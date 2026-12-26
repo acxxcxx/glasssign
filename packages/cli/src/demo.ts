@@ -7,12 +7,13 @@ import {
   Contract,
   Keypair,
   Networks,
+  Transaction,
   TransactionBuilder,
   nativeToScVal,
   rpc,
   scValToBigInt,
 } from '@stellar/stellar-sdk';
-import { formatReportText, inspectTransactionXdr } from '@glasssign/core';
+import { formatReportText, guardedSign, inspectTransactionXdr } from '@glasssign/core';
 
 interface DeploymentManifest {
   network: 'testnet';
@@ -65,11 +66,8 @@ async function getXlmBalance(server: rpc.Server, publicKey: string, xlmSacId: st
   return 'unknown';
 }
 
-async function submitAllowedTx(server: rpc.Server, signer: Keypair, unsignedXdr: string): Promise<string> {
-  let tx = TransactionBuilder.fromXDR(unsignedXdr, Networks.TESTNET);
-  tx = await server.prepareTransaction(tx);
-  tx.sign(signer);
-  const sent = await server.sendTransaction(tx);
+async function sendAndConfirmTx(server: rpc.Server, signedTx: Transaction): Promise<string> {
+  const sent = await server.sendTransaction(signedTx);
   if (sent.status === 'ERROR') {
     throw new Error(`sendTransaction error: ${JSON.stringify(sent.errorResult)}`);
   }
@@ -125,7 +123,7 @@ async function main(): Promise<void> {
       .toXDR();
   };
 
-  // Scenario 1: Benign tip (1 XLM)
+  // Scenario 1: Benign tip (1 XLM) signed via guardedSign (no re-simulation between check and sign)
   console.log('--- [1/4] Benign Tip Jar (benign_tip_jar.tip, 1 XLM) ---');
   const benignXdr = await buildTx(manifest.contracts.benignTipJar.contractId, 'tip', [
     nativeToScVal(Address.fromString(user.publicKey()), { type: 'address' }),
@@ -133,17 +131,21 @@ async function main(): Promise<void> {
     nativeToScVal(Address.fromString(xlmSacId), { type: 'address' }),
     nativeToScVal(10_000_000n, { type: 'i128' }),
   ]);
-  const r1 = await inspectTransactionXdr(benignXdr, {
-    network: 'testnet',
-    rpcUrl: manifest.rpcUrl,
-    simulate: true,
-    policy: 'strict-user',
-  });
-  console.log(formatReportText(r1));
-  if (r1.verdict === 'ALLOW') {
-    const txHash = await submitAllowedTx(server, user, benignXdr);
-    console.log(`-> Signed & confirmed on Testnet: https://stellar.expert/explorer/testnet/tx/${txHash}\n`);
-  }
+  const r1Result = await guardedSign(
+    benignXdr,
+    {
+      asset: 'XLM',
+      maxSpend: 10_000_000n,
+      recipients: [recipient.publicKey()],
+      contracts: [manifest.contracts.benignTipJar.contractId],
+    },
+    user,
+    'strict-user',
+    { network: 'testnet', rpcUrl: manifest.rpcUrl },
+  );
+  console.log(formatReportText(r1Result.report));
+  const txHash = await sendAndConfirmTx(server, r1Result.signedTx);
+  console.log(`-> Signed & confirmed on Testnet: https://stellar.expert/explorer/testnet/tx/${txHash}\n`);
 
   // Scenario 2: Hidden unlimited SEP-41 approve trap
   console.log('--- [2/4] Deceptive Airdrop (airdrop_trap.claim_bonus -> hidden approve(i128::MAX)) ---');

@@ -16,7 +16,8 @@ export type RuleId =
   | 'R07_UNALLOWLISTED_NESTED_CONTRACT'
   | 'R08_CLASSIC_ACCOUNT_HIJACK'
   | 'R09_EXCESSIVE_FEE_OR_DEPTH'
-  | 'R10_UNSIMULATED_BLIND_CALL';
+  | 'R10_UNSIMULATED_BLIND_CALL'
+  | 'R11_INTENT_VIOLATION';
 
 export interface PolicyConfig {
   name: PolicyProfileName;
@@ -130,3 +131,21 @@ export interface InspectionReport {
   humanSummary: string[];
   simulation?: SimulationSummary;
 }
+
+export interface SigningIntent {
+  /** Token contract ID (C...) or 'XLM' (resolved to native SAC for the network). */
+  asset: string;
+  /** Maximum total spend in base units (stroops / raw token units). */
+  maxSpend: bigint;
+  /** Exact allowlist of destination addresses allowed to receive funds. */
+  recipients: string[];
+  /** Exact allowlist of contract IDs allowed to be invoked. */
+  contracts: string[];
+}
+
+export type GuardedSignBlockCode =
+  | 'PARSE_ERROR'
+  | 'SIMULATION_ERROR'
+  | 'INTENT_VIOLATION'
+  | 'POLICY_BLOCKED'
+  | 'AUTH_SWAP_DETECTED';

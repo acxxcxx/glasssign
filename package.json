@@ -13,6 +13,7 @@
     "test": "npm run test -w @glasssign/core && npm run test -w @glasssign/cli",
     "typecheck": "npm run typecheck -w @glasssign/core && npm run typecheck -w @glasssign/cli && npm run typecheck -w @glasssign/web",
     "demo": "npm run demo -w @glasssign/cli",
+    "demo:x402": "npm run demo:x402 -w @glasssign/cli",
     "web:dev": "npm run dev -w @glasssign/web",
     "deploy:testnet": "node scripts/deploy-testnet.mjs"
   },

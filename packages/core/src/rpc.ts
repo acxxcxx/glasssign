@@ -23,7 +23,7 @@ function toAmountString(val: unknown): string {
   return '0';
 }
 
-function diagnosticEventToAssetFlow(ev: rpc.DiagnosticEventInfo): AssetFlow | null {
+export function diagnosticEventToAssetFlow(ev: rpc.DiagnosticEventInfo): AssetFlow | null {
   if (!ev.inSuccessfulContractCall || ev.type !== 'contract' || !ev.contractId) return null;
   const topics = ev.topics;
   const eventName = typeof topics[0] === 'string' ? topics[0] : undefined;

@@ -20,6 +20,7 @@ export * from './xdr.js';
 export * from './rpc.js';
 export * from './rules.js';
 export * from './format.js';
+export * from './guard.js';
 
 export interface InspectOptions {
   network?: NetworkName;
