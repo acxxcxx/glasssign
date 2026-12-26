@@ -1,0 +1,19 @@
+{
+  "name": "@glasssign/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "bin": {
+    "glasssign": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "demo": "node dist/demo.js"
+  },
+  "dependencies": {
+    "@glasssign/core": "0.1.0",
+    "@stellar/stellar-sdk": "^17.5.0"
+  }
+}

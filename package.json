@@ -1,0 +1,24 @@
+{
+  "name": "glasssign",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clear-signing firewall and live auth-tree simulator for Stellar Soroban",
+  "license": "MIT OR Apache-2.0",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w @glasssign/core && npm run build -w @glasssign/cli && npm run build -w @glasssign/web",
+    "test": "npm run test -w @glasssign/core && npm run test -w @glasssign/cli",
+    "typecheck": "npm run typecheck -w @glasssign/core && npm run typecheck -w @glasssign/cli && npm run typecheck -w @glasssign/web",
+    "demo": "npm run demo -w @glasssign/cli",
+    "web:dev": "npm run dev -w @glasssign/web",
+    "deploy:testnet": "node scripts/deploy-testnet.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.4"
+  }
+}
