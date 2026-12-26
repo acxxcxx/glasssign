@@ -10,8 +10,11 @@ import {
 } from '@stellar/stellar-sdk';
 import {
   POLICIES,
+  buildHumanSummary,
+  evaluateRules,
   inspectTransactionHash,
   inspectTransactionXdr,
+  resolvePolicy,
   type DecodedArg,
   type DecodedInvocationNode,
   type InspectionReport,
@@ -413,6 +416,33 @@ export default function App() {
   const [metadata, setMetadata] = useState<ReportMetadata>({ tokens: {}, specs: {} });
   const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
 
+  function handlePolicyChange(nextPolicy: PolicyProfileName) {
+    setPolicy(nextPolicy);
+    setReport((prev) => {
+      if (!prev) return null;
+      const evaluated = evaluateRules({
+        policy: resolvePolicy(nextPolicy),
+        hostCalls: prev.hostCalls,
+        classicOps: prev.classicOps,
+        authEntries: prev.authEntries,
+        assetFlows: prev.assetFlows,
+        feeStroops: prev.feeStroops,
+        simulation: prev.simulation,
+      });
+      const updatedBase = {
+        ...prev,
+        policy: nextPolicy,
+        findings: evaluated.findings,
+        riskScore: evaluated.riskScore,
+        verdict: evaluated.verdict,
+      };
+      return {
+        ...updatedBase,
+        humanSummary: buildHumanSummary(updatedBase),
+      };
+    });
+  }
+
   async function finalizeReport(res: InspectionReport, rpcUrl?: string) {
     const meta = await fetchReportMetadata(res, rpcUrl);
     setMetadata(meta);
@@ -452,6 +482,7 @@ export default function App() {
       });
       await finalizeReport(res, testnetManifest.rpcUrl);
     } catch (e) {
+      setReport(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -467,6 +498,7 @@ export default function App() {
       const res = await inspectTransactionHash(txHashInput.trim(), { network, policy });
       await finalizeReport(res);
     } catch (e) {
+      setReport(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -486,6 +518,7 @@ export default function App() {
       });
       await finalizeReport(res);
     } catch (e) {
+      setReport(null);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
@@ -574,7 +607,7 @@ export default function App() {
             <select
               id="policy-select"
               value={policy}
-              onChange={(e) => setPolicy(e.target.value as PolicyProfileName)}
+              onChange={(e) => handlePolicyChange(e.target.value as PolicyProfileName)}
             >
               {(Object.keys(POLICIES) as PolicyProfileName[]).map((p) => (
                 <option key={p} value={p}>
@@ -639,7 +672,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn-submit"
-                disabled={loading}
+                disabled={loading || !txHashInput.trim()}
                 onClick={runHashInspect}
               >
                 {loading ? 'Inspecting…' : 'Inspect transaction'}
@@ -688,7 +721,7 @@ export default function App() {
               <button
                 type="button"
                 className="btn-submit"
-                disabled={loading}
+                disabled={loading || !xdrInput.trim()}
                 onClick={runXdrInspect}
               >
                 {loading ? 'Simulating…' : 'Inspect XDR'}
