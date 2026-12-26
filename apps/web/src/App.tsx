@@ -10,23 +10,34 @@ import {
 } from '@stellar/stellar-sdk';
 import {
   POLICIES,
-  formatStroops,
   inspectTransactionHash,
   inspectTransactionXdr,
-  shortAddress,
+  type DecodedArg,
   type DecodedInvocationNode,
   type InspectionReport,
   type NetworkName,
   type PolicyProfileName,
+  type RuleFinding,
 } from '@glasssign/core';
 import testnetManifest from '../../../deployments/testnet.json';
+import { fetchReportMetadata, type ReportMetadata } from './metadata';
+import {
+  buildOutcomeSentence,
+  describeFindingPlain,
+  findNodeByPath,
+  formatFeeXlm,
+  formatTokenAmount,
+  reconcileAssetFlows,
+  shortAddr,
+  verdictSubtitle,
+  type MergedAssetFlow,
+} from './presentation';
 
 type Mode = 'scenarios' | 'hash' | 'xdr';
 
 interface DemoScenario {
   id: string;
   title: string;
-  expected: 'ALLOW' | 'BLOCK';
   description: string;
   contractId: string;
   fn: string;
@@ -40,10 +51,8 @@ const DEMO_COLLECTOR = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5
 const SCENARIOS: DemoScenario[] = [
   {
     id: 'benign-tip',
-    title: '1. Benign Tip Jar (1 XLM)',
-    expected: 'ALLOW',
-    description:
-      'Clean single-hop SEP-41 transfer on benign_tip_jar.tip() matching root amount and recipient.',
+    title: 'Tip jar (1 XLM)',
+    description: 'Sends 1 XLM to a single recipient matching the top-level arguments.',
     contractId: testnetManifest.contracts.benignTipJar.contractId,
     fn: 'tip',
     buildArgs: (user, xlmSacId) => [
@@ -55,10 +64,8 @@ const SCENARIOS: DemoScenario[] = [
   },
   {
     id: 'hidden-approve',
-    title: '2. Hidden Unlimited Approve Trap',
-    expected: 'BLOCK',
-    description:
-      'Deceptive airdrop_trap.claim_bonus() that silently embeds token.approve(collector, i128::MAX, +500,000 ledgers).',
+    title: 'Airdrop bonus claim',
+    description: 'Hides an unlimited token approval to a third-party spender.',
     contractId: testnetManifest.contracts.airdropTrap.contractId,
     fn: 'claim_bonus',
     buildArgs: (user, xlmSacId, latestLedger) => [
@@ -71,10 +78,8 @@ const SCENARIOS: DemoScenario[] = [
   },
   {
     id: 'hidden-drain',
-    title: '3. Hidden Nested Drain Trap',
-    expected: 'BLOCK',
-    description:
-      'Deceptive airdrop_trap.claim_instant() that silently executes a nested 50 XLM token.transfer() to a collector.',
+    title: 'Instant airdrop claim',
+    description: 'Hides a nested 50 XLM transfer to a collector address.',
     contractId: testnetManifest.contracts.airdropTrap.contractId,
     fn: 'claim_instant',
     buildArgs: (user, xlmSacId) => [
@@ -86,10 +91,8 @@ const SCENARIOS: DemoScenario[] = [
   },
   {
     id: 'smart-account-hijack',
-    title: '4. Smart-Account Signer Takeover',
-    expected: 'BLOCK',
-    description:
-      'Deceptive account_hijack_demo.sync_profile() embedding nested add_context_rule() + add_signer() calls.',
+    title: 'Profile sync',
+    description: 'Hides nested smart-account signer and rule changes.',
     contractId: testnetManifest.contracts.accountHijackDemo.contractId,
     fn: 'sync_profile',
     buildArgs: (user) => [
@@ -112,55 +115,284 @@ function explorerTxUrl(network: NetworkName, txHash: string): string {
   return `https://stellar.expert/explorer/${net}/tx/${txHash}`;
 }
 
-function AuthTreeNode({
-  node,
-  flaggedPaths,
-  network,
+function nodeAnchorId(entryIndex: number, path: string): string {
+  return `auth-e${entryIndex}-${path.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+}
+
+function AddressValue({
+  address,
+  href,
+  suffix,
 }: {
-  node: DecodedInvocationNode;
-  flaggedPaths: Set<string>;
-  network: NetworkName;
+  address: string;
+  href?: string;
+  suffix?: string;
 }) {
-  const isFlagged = flaggedPaths.has(node.path);
+  const [expanded, setExpanded] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard may be unavailable in non-secure contexts.
+    }
+  }
+
+  const display = expanded ? address : shortAddr(address);
+
   return (
-    <div
-      className={`tree-node ${isFlagged ? 'flagged' : ''}`}
-      style={{ marginLeft: node.depth === 0 ? 0 : 18 }}
-    >
-      <div className="tree-head">
-        <span className="depth-tag">d{node.depth}</span>
-        {node.contractId ? (
-          <a
-            href={explorerContractUrl(network, node.contractId)}
-            target="_blank"
-            rel="noreferrer"
-            title={node.contractId}
-          >
-            {shortAddress(node.contractId)}
+    <span className="addr-inline">
+      <span className="mono addr-text" title={address}>
+        {href ? (
+          <a href={href} target="_blank" rel="noreferrer">
+            {display}
           </a>
         ) : (
-          <span>{node.kind}</span>
+          display
         )}
-        <strong>.{node.functionName ?? node.kind}()</strong>
-        {isFlagged && <span className="badge badge-DANGER">FLAGGED</span>}
+        {suffix && <span className="tree-fn">{suffix}</span>}
+      </span>
+      <button
+        type="button"
+        className="addr-action"
+        onClick={handleCopy}
+        aria-label={`Copy address ${shortAddr(address)}`}
+      >
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+      <button
+        type="button"
+        className="addr-action"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        aria-label={expanded ? `Shorten address ${shortAddr(address)}` : `Show full address ${shortAddr(address)}`}
+      >
+        {expanded ? 'Shorten' : 'Full'}
+      </button>
+    </span>
+  );
+}
+
+function formatTreeArgValue(
+  arg: DecodedArg,
+  argName: string | undefined,
+  node: DecodedInvocationNode,
+  network: NetworkName,
+  metadata: ReportMetadata,
+) {
+  if (arg.type === 'address') {
+    const href = arg.value.startsWith('C') ? explorerContractUrl(network, arg.value) : undefined;
+    return <AddressValue address={arg.value} href={href} />;
+  }
+  if (
+    arg.rawBigInt !== undefined &&
+    (argName === 'amount' ||
+      argName?.endsWith('_amount') ||
+      (node.functionName === 'transfer' && arg.type === 'i128') ||
+      (node.functionName === 'approve' && arg.type === 'i128'))
+  ) {
+    const tokenMeta = node.contractId ? metadata.tokens[node.contractId] : undefined;
+    if (tokenMeta) {
+      return <span className="arg-formatted">{formatTokenAmount(arg.rawBigInt, tokenMeta)}</span>;
+    }
+    // Check if one of the sibling arguments is a known token contract (e.g. tip(from, to, token, amount)).
+    const siblingTokenArg = node.args.find((a) => a.type === 'address' && metadata.tokens[a.value]);
+    if (siblingTokenArg) {
+      return (
+        <span className="arg-formatted">
+          {formatTokenAmount(arg.rawBigInt, metadata.tokens[siblingTokenArg.value])}
+        </span>
+      );
+    }
+  }
+  if (argName === 'expiration_ledger' || argName === 'live_until_ledger') {
+    return <span className="mono">#{arg.value}</span>;
+  }
+  return <span className="mono">{arg.value}</span>;
+}
+
+function AuthTreeNode({
+  entryIndex,
+  node,
+  findingsByPath,
+  network,
+  metadata,
+  highlightedId,
+}: {
+  entryIndex: number;
+  node: DecodedInvocationNode;
+  findingsByPath: Map<string, RuleFinding[]>;
+  network: NetworkName;
+  metadata: ReportMetadata;
+  highlightedId: string | null;
+}) {
+  const nodeFindings = findingsByPath.get(node.path) ?? [];
+  const hasDanger = nodeFindings.some((f) => f.severity === 'DANGER');
+  const hasWarn = !hasDanger && nodeFindings.some((f) => f.severity === 'WARN');
+  const anchorId = nodeAnchorId(entryIndex, node.path);
+  const isHighlighted = highlightedId === anchorId;
+
+  const specNames =
+    node.contractId && node.functionName
+      ? metadata.specs[node.contractId]?.[node.functionName]
+      : undefined;
+
+  return (
+    <div
+      id={anchorId}
+      tabIndex={-1}
+      className={[
+        'tree-branch',
+        node.depth > 0 ? 'tree-child' : '',
+        hasDanger ? 'tree-danger' : '',
+        hasWarn ? 'tree-warn' : '',
+        isHighlighted ? 'tree-highlight' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+    >
+      <div className="tree-row">
+        <div className="tree-call">
+          {node.contractId ? (
+            <AddressValue
+              address={node.contractId}
+              href={explorerContractUrl(network, node.contractId)}
+              suffix={`.${node.functionName ?? node.kind}()`}
+            />
+          ) : (
+            <span className="mono tree-fn">{node.kind}()</span>
+          )}
+          <span className="tree-depth">depth {node.depth}</span>
+        </div>
+
+        {nodeFindings.length > 0 && (
+          <div className="tree-flags">
+            {nodeFindings.map((f, idx) => (
+              <span
+                key={idx}
+                className={f.severity === 'DANGER' ? 'flag-tag flag-danger' : 'flag-tag flag-warn'}
+              >
+                {f.severity === 'DANGER' ? 'Flagged' : 'Warning'}: {f.title}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {node.args.length > 0 && (
+          <dl className="tree-args">
+            {node.args.map((arg, i) => {
+              const label = specNames?.[i] ?? `arg[${i}]`;
+              return (
+                <div key={i} className="tree-arg-row">
+                  <dt className="mono tree-arg-name">{label}</dt>
+                  <dd className="tree-arg-val">
+                    {formatTreeArgValue(arg, specNames?.[i], node, network, metadata)}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+        )}
       </div>
-      {node.args.length > 0 && (
-        <ul className="args-list">
-          {node.args.map((arg, i) => (
-            <li key={i}>
-              arg[{i}] ({arg.type}): {arg.value}
-            </li>
+
+      {node.subInvocations.length > 0 && (
+        <div className="tree-children">
+          {node.subInvocations.map((sub) => (
+            <AuthTreeNode
+              key={sub.path}
+              entryIndex={entryIndex}
+              node={sub}
+              findingsByPath={findingsByPath}
+              network={network}
+              metadata={metadata}
+              highlightedId={highlightedId}
+            />
           ))}
-        </ul>
+        </div>
       )}
-      {node.subInvocations.map((sub) => (
-        <AuthTreeNode
-          key={sub.path}
-          node={sub}
-          flaggedPaths={flaggedPaths}
-          network={network}
-        />
-      ))}
+    </div>
+  );
+}
+
+function FlowRow({
+  flow,
+  network,
+  metadata,
+}: {
+  flow: MergedAssetFlow;
+  network: NetworkName;
+  metadata: ReportMetadata;
+}) {
+  const tokenMeta = metadata.tokens[flow.contractId];
+  const amountLabel = formatTokenAmount(flow.amount, tokenMeta);
+  const kindLabel =
+    flow.kind === 'transfer'
+      ? 'Transfer'
+      : flow.kind === 'approve'
+        ? 'Approval'
+        : flow.kind === 'burn'
+          ? 'Burn'
+          : 'Mint';
+
+  const statusText =
+    flow.matchStatus === 'matched'
+      ? 'Auth and simulation match'
+      : flow.matchStatus === 'mismatch'
+        ? 'Mismatch'
+        : flow.matchStatus === 'auth_only'
+          ? 'From authorization only'
+          : 'From simulation event';
+
+  return (
+    <div className={`flow-row ${flow.matchStatus === 'mismatch' ? 'flow-row-mismatch' : ''}`}>
+      <div className="flow-main">
+        <span className="flow-kind">{kindLabel}</span>
+        <span className="flow-amount">{amountLabel}</span>
+        <span
+          className={
+            flow.matchStatus === 'mismatch' ? 'flow-status flow-status-danger' : 'flow-status'
+          }
+        >
+          {statusText}
+        </span>
+      </div>
+      <div className="flow-parties">
+        {flow.from && (
+          <div className="flow-party">
+            <span className="flow-party-label">From</span>
+            <AddressValue address={flow.from} />
+          </div>
+        )}
+        {flow.to && (
+          <div className="flow-party">
+            <span className="flow-party-label">To</span>
+            <AddressValue address={flow.to} />
+          </div>
+        )}
+        {flow.spender && (
+          <div className="flow-party">
+            <span className="flow-party-label">Spender</span>
+            <AddressValue address={flow.spender} />
+          </div>
+        )}
+        <div className="flow-party">
+          <span className="flow-party-label">Token</span>
+          <AddressValue
+            address={flow.contractId}
+            href={explorerContractUrl(network, flow.contractId)}
+          />
+        </div>
+        {flow.expirationLedger !== undefined && (
+          <div className="flow-party">
+            <span className="flow-party-label">Expires</span>
+            <span className="mono">ledger #{flow.expirationLedger}</span>
+          </div>
+        )}
+      </div>
+      {flow.mismatchReason && <p className="flow-mismatch-note">{flow.mismatchReason}</p>}
     </div>
   );
 }
@@ -178,6 +410,15 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<InspectionReport | null>(null);
+  const [metadata, setMetadata] = useState<ReportMetadata>({ tokens: {}, specs: {} });
+  const [highlightedNodeId, setHighlightedNodeId] = useState<string | null>(null);
+
+  async function finalizeReport(res: InspectionReport, rpcUrl?: string) {
+    const meta = await fetchReportMetadata(res, rpcUrl);
+    setMetadata(meta);
+    setReport(res);
+    setHighlightedNodeId(null);
+  }
 
   async function runLiveScenario(scenario: DemoScenario) {
     setLoading(true);
@@ -209,7 +450,7 @@ export default function App() {
         simulate: true,
         policy,
       });
-      setReport(res);
+      await finalizeReport(res, testnetManifest.rpcUrl);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -224,7 +465,7 @@ export default function App() {
     setActiveScenarioId(null);
     try {
       const res = await inspectTransactionHash(txHashInput.trim(), { network, policy });
-      setReport(res);
+      await finalizeReport(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -243,7 +484,7 @@ export default function App() {
         policy,
         simulate: simulateXdr,
       });
-      setReport(res);
+      await finalizeReport(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -251,51 +492,74 @@ export default function App() {
     }
   }
 
-  const flaggedPaths = new Set(
-    (report?.findings ?? [])
-      .filter((f) => f.severity === 'DANGER' && f.nodePath)
-      .map((f) => f.nodePath!),
-  );
+  function jumpToTreeNode(entryIndex: number, path: string) {
+    const id = nodeAnchorId(entryIndex, path);
+    setHighlightedNodeId(id);
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.focus({ preventScroll: true });
+    }
+  }
+
+  const findingsByPath = new Map<string, RuleFinding[]>();
+  if (report) {
+    for (const f of report.findings) {
+      if (!f.nodePath) continue;
+      const list = findingsByPath.get(f.nodePath) ?? [];
+      list.push(f);
+      findingsByPath.set(f.nodePath, list);
+    }
+  }
+
+  const reconciled = report
+    ? reconcileAssetFlows(report.assetFlows, Boolean(report.simulation?.succeeded), metadata.tokens)
+    : null;
+
+  const outcomeSentence =
+    report && reconciled ? buildOutcomeSentence(report, metadata, reconciled) : '';
+
+  const sortedFindings = report
+    ? [...report.findings].sort((a, b) => {
+        const rank = { DANGER: 0, WARN: 1, INFO: 2 };
+        return rank[a.severity] - rank[b.severity];
+      })
+    : [];
 
   return (
-    <div className="shell">
-      <header className="header">
-        <div className="brand">
-          <div className="logo">GS</div>
-          <div>
-            <h1>GlassSign</h1>
-            <p>
-              Clear-signing firewall & live auth-tree simulator for Stellar Soroban (Protocol{' '}
-              {testnetManifest.protocolVersion})
-            </p>
-          </div>
-        </div>
-        <div className="pill-row">
-          <span className="pill">
-            <strong>Zero Keys</strong> · Pure Client-Side
-          </span>
-          <span className="pill">
-            <strong>Live RPC</strong> · soroban-testnet.stellar.org
-          </span>
+    <div className="page">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <h1 className="wordmark">GlassSign</h1>
+          <p className="topbar-note">Inspect Stellar Soroban transactions before signing.</p>
         </div>
       </header>
 
-      <div className="grid">
-        <aside className="card">
-          <div className="tabs">
+      <div className="workbench">
+        <aside className="rail" aria-label="Transaction input">
+          <div className="tabs" role="tablist" aria-label="Input source">
             <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'scenarios'}
               className={`tab ${mode === 'scenarios' ? 'active' : ''}`}
               onClick={() => setMode('scenarios')}
             >
-              Testnet Traps
+              Testnet scenarios
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'hash'}
               className={`tab ${mode === 'hash' ? 'active' : ''}`}
               onClick={() => setMode('hash')}
             >
-              TX Hash
+              TX hash
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'xdr'}
               className={`tab ${mode === 'xdr' ? 'active' : ''}`}
               onClick={() => setMode('xdr')}
             >
@@ -303,95 +567,114 @@ export default function App() {
             </button>
           </div>
 
-          <label className="label" htmlFor="policy-select">
-            Security Policy Profile
-          </label>
-          <select
-            id="policy-select"
-            value={policy}
-            onChange={(e) => setPolicy(e.target.value as PolicyProfileName)}
-          >
-            {(Object.keys(POLICIES) as PolicyProfileName[]).map((p) => (
-              <option key={p} value={p}>
-                {p}
-              </option>
-            ))}
-          </select>
-          <p className="scenario-desc" style={{ marginTop: 6 }}>
-            {POLICIES[policy].description}
-          </p>
+          <div className="field-group">
+            <label className="field-label" htmlFor="policy-select">
+              Policy
+            </label>
+            <select
+              id="policy-select"
+              value={policy}
+              onChange={(e) => setPolicy(e.target.value as PolicyProfileName)}
+            >
+              {(Object.keys(POLICIES) as PolicyProfileName[]).map((p) => (
+                <option key={p} value={p}>
+                  {p}
+                </option>
+              ))}
+            </select>
+            <p className="field-help">{POLICIES[policy].description}</p>
+          </div>
 
           {mode === 'scenarios' && (
-            <div className="scenario-list">
-              {SCENARIOS.map((sc) => (
-                <button
-                  key={sc.id}
-                  className={`scenario-btn ${activeScenarioId === sc.id ? 'active' : ''}`}
-                  disabled={loading}
-                  onClick={() => runLiveScenario(sc)}
-                >
-                  <div className="scenario-head">
-                    <span className="scenario-title">{sc.title}</span>
-                    <span className={`badge badge-${sc.expected}`}>{sc.expected}</span>
-                  </div>
-                  <div className="scenario-desc">{sc.description}</div>
-                </button>
-              ))}
+            <div className="scenario-section">
+              <div className="section-label">Testnet examples</div>
+              <ul className="scenario-list">
+                {SCENARIOS.map((sc) => (
+                  <li key={sc.id} className="scenario-item">
+                    <button
+                      type="button"
+                      data-scenario-btn
+                      className={`scenario-btn ${activeScenarioId === sc.id ? 'active' : ''}`}
+                      disabled={loading}
+                      onClick={() => runLiveScenario(sc)}
+                    >
+                      <span className="scenario-title">{sc.title}</span>
+                      <span className="scenario-desc">{sc.description}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
           {mode === 'hash' && (
-            <div>
-              <label className="label" htmlFor="hash-network">
-                Network
-              </label>
-              <select
-                id="hash-network"
-                value={network}
-                onChange={(e) => setNetwork(e.target.value as NetworkName)}
-              >
-                <option value="testnet">Testnet</option>
-                <option value="mainnet">Mainnet</option>
-              </select>
+            <div className="input-form">
+              <div className="field-group">
+                <label className="field-label" htmlFor="hash-network">
+                  Network
+                </label>
+                <select
+                  id="hash-network"
+                  value={network}
+                  onChange={(e) => setNetwork(e.target.value as NetworkName)}
+                >
+                  <option value="testnet">Testnet</option>
+                  <option value="mainnet">Mainnet</option>
+                </select>
+              </div>
 
-              <label className="label" htmlFor="hash-input">
-                Transaction Hash
-              </label>
-              <input
-                id="hash-input"
-                value={txHashInput}
-                onChange={(e) => setTxHashInput(e.target.value)}
-                placeholder="64-char hex transaction hash..."
-              />
-              <button className="btn-primary" disabled={loading} onClick={runHashInspect}>
-                {loading ? 'Fetching & Inspecting…' : 'Inspect On-Chain TX'}
+              <div className="field-group">
+                <label className="field-label" htmlFor="hash-input">
+                  Transaction hash
+                </label>
+                <input
+                  id="hash-input"
+                  className="mono"
+                  value={txHashInput}
+                  onChange={(e) => setTxHashInput(e.target.value)}
+                  placeholder="64-character hex hash"
+                />
+              </div>
+
+              <button
+                type="button"
+                className="btn-submit"
+                disabled={loading}
+                onClick={runHashInspect}
+              >
+                {loading ? 'Inspecting…' : 'Inspect transaction'}
               </button>
             </div>
           )}
 
           {mode === 'xdr' && (
-            <div>
-              <label className="label" htmlFor="xdr-network">
-                Network
-              </label>
-              <select
-                id="xdr-network"
-                value={network}
-                onChange={(e) => setNetwork(e.target.value as NetworkName)}
-              >
-                <option value="testnet">Testnet</option>
-                <option value="mainnet">Mainnet</option>
-              </select>
+            <div className="input-form">
+              <div className="field-group">
+                <label className="field-label" htmlFor="xdr-network">
+                  Network
+                </label>
+                <select
+                  id="xdr-network"
+                  value={network}
+                  onChange={(e) => setNetwork(e.target.value as NetworkName)}
+                >
+                  <option value="testnet">Testnet</option>
+                  <option value="mainnet">Mainnet</option>
+                </select>
+              </div>
 
-              <label className="label" htmlFor="xdr-input">
-                Base64 TransactionEnvelope XDR
-              </label>
-              <textarea
-                id="xdr-input"
-                value={xdrInput}
-                onChange={(e) => setXdrInput(e.target.value)}
-                placeholder="Paste unsigned or signed Stellar TransactionEnvelope XDR..."
-              />
+              <div className="field-group">
+                <label className="field-label" htmlFor="xdr-input">
+                  TransactionEnvelope XDR (base64)
+                </label>
+                <textarea
+                  id="xdr-input"
+                  className="mono"
+                  value={xdrInput}
+                  onChange={(e) => setXdrInput(e.target.value)}
+                  placeholder="Paste unsigned or signed base64 XDR"
+                />
+              </div>
 
               <label className="checkbox-row">
                 <input
@@ -399,186 +682,322 @@ export default function App() {
                   checked={simulateXdr}
                   onChange={(e) => setSimulateXdr(e.target.checked)}
                 />
-                Run live RPC simulation (discover hidden sub-invocations & events)
+                <span>Simulate on Soroban RPC to reveal nested calls and token events</span>
               </label>
 
-              <button className="btn-primary" disabled={loading} onClick={runXdrInspect}>
-                {loading ? 'Simulating & Inspecting…' : 'Inspect XDR'}
+              <button
+                type="button"
+                className="btn-submit"
+                disabled={loading}
+                onClick={runXdrInspect}
+              >
+                {loading ? 'Simulating…' : 'Inspect XDR'}
               </button>
             </div>
           )}
         </aside>
 
-        <main className="card">
-          {error && <div className="error-box">Error: {error}</div>}
+        <main className="inspector" aria-live="polite">
+          {error && (
+            <div className="error-strip" role="alert">
+              <strong>Inspection failed:</strong> <span className="mono">{error}</span>
+            </div>
+          )}
 
           {!report && !loading && (
             <div className="empty-state">
-              <p style={{ fontSize: 16, color: 'var(--text)', marginBottom: 8 }}>
-                Select one of the 4 live Testnet scenarios on the left
-              </p>
-              <p style={{ fontSize: 13 }}>
-                GlassSign builds an unsigned transaction, simulates it directly against{' '}
-                <code>soroban-testnet.stellar.org</code> (Protocol 30), decodes the entire recursive{' '}
-                <code>SorobanAuthorizationEntry</code> tree, and evaluates deterministic safety
-                rules R01–R10 before any signature is produced.
+              <h2>Select a transaction to inspect</h2>
+              <p>
+                Choose a testnet example on the left, look up a transaction hash, or paste raw XDR.
+                GlassSign simulates the transaction against Soroban RPC, decodes the authorization
+                tree, and checks it against the selected policy without accessing any keys.
               </p>
             </div>
           )}
 
           {loading && (
             <div className="empty-state">
-              <p style={{ fontSize: 15, color: 'var(--accent)' }}>
-                Simulating live on Stellar RPC & walking SorobanAuthorizationEntry tree…
+              <p className="loading-text">
+                Simulating transaction on Soroban RPC and reading contract metadata…
               </p>
             </div>
           )}
 
-          {report && !loading && (
-            <>
-              <div className={`verdict-banner verdict-${report.verdict}`}>
-                <div>
-                  <div className="verdict-title">
-                    {report.verdict === 'ALLOW'
-                      ? 'ALLOW — Safe to Sign'
-                      : report.verdict === 'REVIEW'
-                        ? 'REVIEW — Caution Advised'
-                        : 'BLOCK — Signing Refused'}
-                  </div>
-                  <div className="verdict-meta">
-                    Risk Score: {report.riskScore}/100 · Policy: {report.policy} · Network:{' '}
-                    {report.network}
-                  </div>
+          {report && reconciled && !loading && (
+            <article className="report">
+              {/* 1 & 2 & 3: Top outcome sentence + single verdict display */}
+              <section className="report-lead">
+                <h2 className="outcome-headline" data-headline>
+                  {outcomeSentence}
+                </h2>
+                <div
+                  className={`verdict-bar verdict-${report.verdict}`}
+                  data-verdict={report.verdict}
+                >
+                  <span className="verdict-word">{report.verdict}</span>
+                  <span className="verdict-note">{verdictSubtitle(report.verdict)}</span>
                 </div>
-                <span className={`badge badge-${report.verdict}`}>{report.verdict}</span>
-              </div>
+              </section>
 
-              {report.txHash && (
-                <div className="verdict-meta" style={{ marginBottom: 12 }}>
-                  TX:{' '}
-                  <a href={explorerTxUrl(report.network, report.txHash)} target="_blank" rel="noreferrer">
-                    {report.txHash}
-                  </a>
-                </div>
-              )}
-
-              {report.simulation && (
-                <div className="verdict-meta" style={{ marginBottom: 12 }}>
-                  Simulation: {report.simulation.succeeded ? 'SUCCESS' : 'FAILED'} · Ledger #
-                  {report.simulation.latestLedger} · Events: {report.simulation.eventCount}
-                  {report.simulation.minResourceFeeStroops
-                    ? ` · MinResourceFee: ${report.simulation.minResourceFeeStroops} stroops`
-                    : ''}
-                </div>
-              )}
-
-              <div className="section-title">Clear-Signing Summary</div>
-              <ul className="summary-list">
-                {report.humanSummary.map((line, idx) => (
-                  <li key={idx}>{line}</li>
-                ))}
-              </ul>
-
-              {report.findings.length > 0 && (
-                <>
-                  <div className="section-title">Triggered Firewall Rules ({report.findings.length})</div>
-                  {report.findings.map((f, idx) => (
-                    <div key={idx} className={`finding-card ${f.severity}`}>
-                      <div className="finding-head">
-                        <span className={`badge badge-${f.severity}`}>{f.severity}</span>
-                        <code>{f.ruleId}</code>
-                        <span>{f.title}</span>
-                      </div>
-                      <div className="finding-body">{f.explanation}</div>
-                    </div>
-                  ))}
-                </>
-              )}
-
-              <div className="section-title">
-                Recursive Soroban Authorization Tree ({report.authEntries.length} entr
-                {report.authEntries.length === 1 ? 'y' : 'ies'})
-              </div>
-              {report.authEntries.length === 0 ? (
-                <p className="scenario-desc">No SorobanAuthorizationEntry items in this transaction.</p>
-              ) : (
-                report.authEntries.map((entry) => (
-                  <div key={entry.index} style={{ marginBottom: 12 }}>
-                    <div className="verdict-meta" style={{ marginBottom: 4 }}>
-                      Auth Entry #{entry.index} · credentials: <strong>{entry.credentialType}</strong>
-                      {entry.signerAddress ? ` (${shortAddress(entry.signerAddress)})` : ''}
-                      {entry.signatureExpirationLedger !== undefined
-                        ? ` · exp ledger ${entry.signatureExpirationLedger}`
-                        : ''}
-                    </div>
-                    <AuthTreeNode
-                      node={entry.rootInvocation}
-                      flaggedPaths={flaggedPaths}
-                      network={report.network}
-                    />
-                  </div>
-                ))
-              )}
-
-              {report.assetFlows.length > 0 && (
-                <>
-                  <div className="section-title">Decoded Token Flows & Approvals</div>
-                  <ul className="summary-list">
-                    {report.assetFlows.map((flow, idx) => (
-                      <li key={idx} style={{ fontFamily: 'var(--mono)', fontSize: 12 }}>
-                        [{flow.source}] <strong>{flow.kind}</strong> {formatStroops(flow.amount)} on{' '}
-                        <a
-                          href={explorerContractUrl(report.network, flow.contractId)}
-                          target="_blank"
-                          rel="noreferrer"
+              {/* 8: For BLOCK / REVIEW, show dangerous hidden calls first with tree position */}
+              {sortedFindings.length > 0 && (
+                <section className="report-section">
+                  <h3 className="section-heading">
+                    {report.verdict === 'BLOCK' ? 'Flagged calls' : 'Policy notes'}
+                  </h3>
+                  <ul className="findings-list">
+                    {sortedFindings.map((f, idx) => {
+                      const located = findNodeByPath(report, f.nodePath);
+                      return (
+                        <li
+                          key={idx}
+                          className={`finding-item finding-${f.severity}`}
                         >
-                          {shortAddress(flow.contractId)}
-                        </a>
-                        {flow.from ? ` from ${shortAddress(flow.from)}` : ''}
-                        {flow.to ? ` -> ${shortAddress(flow.to)}` : ''}
-                        {flow.spender ? ` spender ${shortAddress(flow.spender)}` : ''}
-                        {flow.expirationLedger ? ` (exp #${flow.expirationLedger})` : ''}
+                          <div className="finding-top">
+                            <span className="finding-title">{f.title}</span>
+                            <span className="mono finding-rule">{f.ruleId}</span>
+                          </div>
+                          <p className="finding-desc">
+                            {describeFindingPlain(f, report, metadata)}
+                          </p>
+                          {located && f.nodePath && (
+                            <div className="finding-loc">
+                              <span className="mono">
+                                {shortAddr(located.node.contractId)}.
+                                {located.node.functionName ?? located.node.kind}()
+                              </span>
+                              <span>
+                                Auth entry #{located.entryIndex}, depth {located.node.depth} (
+                                <span className="mono">{f.nodePath}</span>)
+                              </span>
+                              <button
+                                type="button"
+                                className="jump-btn"
+                                onClick={() => jumpToTreeNode(located.entryIndex, f.nodePath!)}
+                              >
+                                Show in auth tree
+                              </button>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              )}
+
+              {/* 4 & 5: Token transfers & approvals (formatted with contract symbol/decimals, merged or mismatch warning) */}
+              {reconciled.rows.length > 0 && (
+                <section className="report-section">
+                  <h3 className="section-heading">Token transfers and approvals</h3>
+                  {reconciled.hasMismatch && (
+                    <div className="mismatch-banner" role="alert">
+                      <strong>Warning: authorization and simulation do not match.</strong>
+                      <ul>
+                        {reconciled.mismatchWarnings.map((w, i) => (
+                          <li key={i}>{w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="flow-list">
+                    {reconciled.rows.map((row) => (
+                      <FlowRow
+                        key={row.id}
+                        flow={row}
+                        network={report.network}
+                        metadata={metadata}
+                      />
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {/* Classic operations (if any) */}
+              {report.classicOps.length > 0 && (
+                <section className="report-section">
+                  <h3 className="section-heading">Classic operations</h3>
+                  <ul className="classic-list">
+                    {report.classicOps.map((op) => (
+                      <li key={op.operationIndex} className="classic-row">
+                        <span className="mono">op[{op.operationIndex}]</span>
+                        <strong>{op.type}</strong>
+                        {op.details.amount && op.details.asset && (
+                          <span>
+                            {String(op.details.amount)} {String(op.details.asset)}
+                          </span>
+                        )}
+                        {op.details.destination && (
+                          <AddressValue address={String(op.details.destination)} />
+                        )}
                       </li>
                     ))}
                   </ul>
-                </>
+                </section>
               )}
-            </>
+
+              {/* 6: Indented authorization tree with spec argument names + copy/full addresses */}
+              <section className="report-section">
+                <h3 className="section-heading">Authorization tree</h3>
+                {report.authEntries.length === 0 ? (
+                  <p className="muted-note">No Soroban authorization entries in this transaction.</p>
+                ) : (
+                  <div className="tree-entries">
+                    {report.authEntries.map((entry) => (
+                      <div key={entry.index} className="tree-entry">
+                        <div className="tree-entry-meta">
+                          <span>Entry #{entry.index}</span>
+                          <span className="mono">{entry.credentialType}</span>
+                          {entry.signerAddress && <AddressValue address={entry.signerAddress} />}
+                        </div>
+                        <AuthTreeNode
+                          entryIndex={entry.index}
+                          node={entry.rootInvocation}
+                          findingsByPath={findingsByPath}
+                          network={report.network}
+                          metadata={metadata}
+                          highlightedId={highlightedNodeId}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* 7: Collapsible Technical details */}
+              <section className="report-section">
+                <details className="tech-details">
+                  <summary className="tech-summary">Technical details</summary>
+                  <dl className="tech-grid">
+                    <div className="tech-row">
+                      <dt>Network</dt>
+                      <dd>{report.network}</dd>
+                    </div>
+                    <div className="tech-row">
+                      <dt>Policy</dt>
+                      <dd className="mono">{report.policy}</dd>
+                    </div>
+                    <div className="tech-row">
+                      <dt>Risk score</dt>
+                      <dd className="mono">{report.riskScore} / 100</dd>
+                    </div>
+                    {report.sourceAccount && (
+                      <div className="tech-row">
+                        <dt>Source account</dt>
+                        <dd>
+                          <AddressValue address={report.sourceAccount} />
+                        </dd>
+                      </div>
+                    )}
+                    {report.txHash && (
+                      <div className="tech-row">
+                        <dt>Transaction hash</dt>
+                        <dd>
+                          <a
+                            className="mono hash-link"
+                            href={explorerTxUrl(report.network, report.txHash)}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {report.txHash}
+                          </a>
+                        </dd>
+                      </div>
+                    )}
+                    {report.simulation && (
+                      <>
+                        <div className="tech-row">
+                          <dt>Simulation</dt>
+                          <dd>
+                            {report.simulation.succeeded
+                              ? 'Succeeded'
+                              : `Failed (${report.simulation.error ?? 'unknown error'})`}
+                          </dd>
+                        </div>
+                        <div className="tech-row">
+                          <dt>Ledger</dt>
+                          <dd className="mono">#{report.simulation.latestLedger}</dd>
+                        </div>
+                        <div className="tech-row">
+                          <dt>Diagnostic events</dt>
+                          <dd className="mono">{report.simulation.eventCount}</dd>
+                        </div>
+                        {report.simulation.minResourceFeeStroops && (
+                          <div className="tech-row">
+                            <dt>Min resource fee</dt>
+                            <dd className="mono">
+                              {formatFeeXlm(report.simulation.minResourceFeeStroops)}
+                            </dd>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {report.feeStroops && (
+                      <div className="tech-row">
+                        <dt>Envelope fee</dt>
+                        <dd className="mono">{formatFeeXlm(report.feeStroops)}</dd>
+                      </div>
+                    )}
+                    {report.assetFlows.length > 0 && (
+                      <div className="tech-row tech-row-full">
+                        <dt>Raw token values</dt>
+                        <dd>
+                          <ul className="raw-list">
+                            {report.assetFlows.map((f, i) => {
+                              const meta = metadata.tokens[f.contractId];
+                              return (
+                                <li key={i} className="mono">
+                                  [{f.source}] {f.kind} {f.amount} raw
+                                  {meta ? ` (${meta.symbol}, ${meta.decimals} decimals)` : ''} on{' '}
+                                  {shortAddr(f.contractId)}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </details>
+              </section>
+            </article>
           )}
         </main>
       </div>
 
       <footer className="footer">
-        <span>
-          Deployed Testnet contracts (Protocol {testnetManifest.protocolVersion}):{' '}
-          <a
-            href={explorerContractUrl('testnet', testnetManifest.contracts.benignTipJar.contractId)}
-            target="_blank"
-            rel="noreferrer"
-          >
-            benign_tip_jar
-          </a>{' '}
-          ·{' '}
-          <a
-            href={explorerContractUrl('testnet', testnetManifest.contracts.airdropTrap.contractId)}
-            target="_blank"
-            rel="noreferrer"
-          >
-            airdrop_trap
-          </a>{' '}
-          ·{' '}
-          <a
-            href={explorerContractUrl(
-              'testnet',
-              testnetManifest.contracts.accountHijackDemo.contractId,
-            )}
-            target="_blank"
-            rel="noreferrer"
-          >
-            account_hijack_demo
-          </a>
-        </span>
-        <span>Independent open-source software (MIT / Apache-2.0) · Not affiliated with SDF</span>
+        <div className="footer-inner">
+          <span>
+            Testnet contracts:{' '}
+            <a
+              href={explorerContractUrl('testnet', testnetManifest.contracts.benignTipJar.contractId)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              benign_tip_jar
+            </a>
+            {', '}
+            <a
+              href={explorerContractUrl('testnet', testnetManifest.contracts.airdropTrap.contractId)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              airdrop_trap
+            </a>
+            {', '}
+            <a
+              href={explorerContractUrl(
+                'testnet',
+                testnetManifest.contracts.accountHijackDemo.contractId,
+              )}
+              target="_blank"
+              rel="noreferrer"
+            >
+              account_hijack_demo
+            </a>
+          </span>
+          <span>Zero keys. Client-side inspection against Soroban RPC.</span>
+        </div>
       </footer>
     </div>
   );
