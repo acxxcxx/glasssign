@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { AssetFlow } from '@glasssign/core';
-import { formatTokenAmount, reconcileAssetFlows } from '../src/presentation';
+import type { AssetFlow, InspectionReport } from '@glasssign/core';
+import {
+  buildOutcomeSentence,
+  describeFindingPlain,
+  formatTokenAmount,
+  parseXlmToStroops,
+  reconcileAssetFlows,
+} from '../src/presentation';
 import type { TokenMetadata } from '../src/metadata';
 
 const XLM_META: TokenMetadata = {
@@ -79,5 +85,55 @@ describe('amount formatting and transfer matching', () => {
     expect(res.rows[0]?.matchStatus).toBe('mismatch');
     expect(res.mismatchWarnings[0]).toContain('1 XLM');
     expect(res.mismatchWarnings[0]).toContain('50 XLM');
+  });
+
+  it('parses XLM decimal strings to bigint stroops without floats', () => {
+    expect(parseXlmToStroops('1')).toBe(10_000_000n);
+    expect(parseXlmToStroops('0.25')).toBe(2_500_000n);
+    expect(parseXlmToStroops('50.0000001')).toBe(500_000_001n);
+    expect(parseXlmToStroops('-1')).toBeNull();
+    expect(parseXlmToStroops('abc')).toBeNull();
+  });
+
+  it('formats R11 intent violations with token amounts and shortened addresses', () => {
+    const report: InspectionReport = {
+      network: 'testnet',
+      policy: 'agent-x402',
+      verdict: 'BLOCK',
+      riskScore: 90,
+      isFeeBump: false,
+      hostCalls: [],
+      classicOps: [],
+      authEntries: [],
+      assetFlows: [
+        {
+          kind: 'transfer',
+          contractId: XLM_META.contractId,
+          from: 'GAMCR5QMATEVLWSDMRLT2W44XPREGGY2XKHBC6G2T2Y5DWCUYBT2SU6D',
+          to: 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
+          amount: '500000000',
+          source: 'simulation_event',
+        },
+      ],
+      findings: [
+        {
+          ruleId: 'R11_INTENT_VIOLATION',
+          severity: 'DANGER',
+          title: 'Simulated outflow exceeds intent.maxSpend',
+          explanation: 'Simulated token outflow (500000000) exceeds maxSpend (10000000).',
+          contractId: XLM_META.contractId,
+        },
+      ],
+      humanSummary: [],
+    };
+    const meta = { tokens: { [XLM_META.contractId]: XLM_META }, specs: {} };
+    const reconciled = reconcileAssetFlows(report.assetFlows, true, meta.tokens);
+
+    expect(buildOutcomeSentence(report, meta, reconciled)).toBe(
+      'This transaction tries to send 50 XLM to GBBD…FLA5, outside your intent.',
+    );
+    expect(describeFindingPlain(report.findings[0]!, report, meta)).toBe(
+      'Simulated token outflow (50 XLM) exceeds maxSpend (1 XLM).',
+    );
   });
 });

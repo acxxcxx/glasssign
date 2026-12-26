@@ -24,7 +24,14 @@ const CONTRACTS = [
   { key: 'airdropTrap', file: 'airdrop_trap.wasm' },
   { key: 'mockSmartAccount', file: 'mock_smart_account.wasm' },
   { key: 'accountHijackDemo', file: 'account_hijack_demo.wasm' },
+  { key: 'swapTrap', file: 'swap_trap.wasm' },
 ];
+
+function parseOnlyFilter(argv) {
+  const idx = argv.indexOf('--only');
+  if (idx === -1 || !argv[idx + 1]) return null;
+  return new Set(argv[idx + 1].split(',').map((s) => s.trim()).filter(Boolean));
+}
 
 async function fundAccount(publicKey) {
   const res = await fetch(`${FRIENDBOT_URL}?addr=${encodeURIComponent(publicKey)}`);
@@ -120,17 +127,34 @@ async function main() {
     await fundAccount(deployer.publicKey());
   }
 
-  const versionInfo = await server.getVersionInfo();
-  const manifest = {
-    network: 'testnet',
-    rpcUrl: RPC_URL,
-    protocolVersion: versionInfo.protocolVersion,
-    deployedAt: new Date().toISOString(),
-    deployer: deployer.publicKey(),
-    contracts: {},
-  };
+  const only = parseOnlyFilter(process.argv.slice(2));
+  const outDir = path.resolve('deployments');
+  const outPath = path.join(outDir, 'testnet.json');
+  const existing = only && fs.existsSync(outPath) ? JSON.parse(fs.readFileSync(outPath, 'utf8')) : null;
 
-  for (const item of CONTRACTS) {
+  const versionInfo = await server.getVersionInfo();
+  const manifest = existing
+    ? {
+        ...existing,
+        protocolVersion: versionInfo.protocolVersion,
+        updatedAt: new Date().toISOString(),
+        contracts: { ...existing.contracts },
+      }
+    : {
+        network: 'testnet',
+        rpcUrl: RPC_URL,
+        protocolVersion: versionInfo.protocolVersion,
+        deployedAt: new Date().toISOString(),
+        deployer: deployer.publicKey(),
+        contracts: {},
+      };
+
+  const toDeploy = only ? CONTRACTS.filter((c) => only.has(c.key)) : CONTRACTS;
+  if (toDeploy.length === 0) {
+    throw new Error(`No contracts matched --only filter`);
+  }
+
+  for (const item of toDeploy) {
     const wasmPath = path.join(WASM_DIR, item.file);
     if (!fs.existsSync(wasmPath)) {
       throw new Error(`Missing WASM artifact: ${wasmPath}`);
@@ -143,9 +167,7 @@ async function main() {
     console.log(`  deployTx:   https://stellar.expert/explorer/testnet/tx/${deployed.deployTxHash}`);
   }
 
-  const outDir = path.resolve('deployments');
   fs.mkdirSync(outDir, { recursive: true });
-  const outPath = path.join(outDir, 'testnet.json');
   fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
   console.log(`Wrote ${outPath}`);
 }

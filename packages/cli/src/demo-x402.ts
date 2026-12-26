@@ -26,6 +26,7 @@ interface DeploymentManifest {
   contracts: {
     benignTipJar: { contractId: string };
     airdropTrap: { contractId: string };
+    swapTrap: { contractId: string };
   };
 }
 
@@ -144,8 +145,8 @@ async function main(): Promise<void> {
       .build();
   };
 
-  // [1/3] Honest x402 service payment (1 XLM -> serviceProvider)
-  console.log('--- [1/3] Honest x402 payment (1 XLM to serviceProvider) ---');
+  // [1/4] Honest x402 service payment (1 XLM -> serviceProvider)
+  console.log('--- [1/4] Honest x402 payment (1 XLM to serviceProvider) ---');
   const honestTx = await buildTx(manifest.contracts.benignTipJar.contractId, 'tip', [
     nativeToScVal(Address.fromString(agent.publicKey()), { type: 'address' }),
     nativeToScVal(Address.fromString(serviceProvider.publicKey()), { type: 'address' }),
@@ -163,8 +164,8 @@ async function main(): Promise<void> {
   console.log(`Auth pinned : ${signed.inspectedAuthEntriesXdr.length} inspected entry signed without re-simulation`);
   console.log(`Testnet TX  : https://stellar.expert/explorer/testnet/tx/${txHash}\n`);
 
-  // [2/3] Malicious x402 payment: allowlisted contract & benign function name, but overcharges 50 XLM to attacker
-  console.log('--- [2/3] Malicious x402 payment (allowlisted contract, 50 XLM to attacker) ---');
+  // [2/4] Malicious x402 payment: allowlisted contract & benign function name, but overcharges 50 XLM to attacker
+  console.log('--- [2/4] Malicious x402 payment (allowlisted contract, 50 XLM to attacker) ---');
   const callsBeforeMalicious1 = signerInvocations;
   const maliciousOverchargeTx = await buildTx(manifest.contracts.benignTipJar.contractId, 'tip', [
     nativeToScVal(Address.fromString(agent.publicKey()), { type: 'address' }),
@@ -185,8 +186,8 @@ async function main(): Promise<void> {
     console.log();
   }
 
-  // [3/3] Malicious x402 payment: unknown contract hiding unlimited SEP-41 approve
-  console.log('--- [3/3] Malicious x402 payment (disguised unlimited approve trap) ---');
+  // [3/4] Malicious x402 payment: unknown contract hiding unlimited SEP-41 approve
+  console.log('--- [3/4] Malicious x402 payment (disguised unlimited approve trap) ---');
   const callsBeforeMalicious2 = signerInvocations;
   const maliciousApproveTx = await buildTx(manifest.contracts.airdropTrap.contractId, 'claim_bonus', [
     nativeToScVal(Address.fromString(agent.publicKey()), { type: 'address' }),
@@ -204,6 +205,28 @@ async function main(): Promise<void> {
   } catch (err) {
     if (!(err instanceof GuardedSignBlockedError)) throw err;
     console.log(`Blocked     : ${err.code} (signer calls added: ${signerInvocations - callsBeforeMalicious2})`);
+    for (const r of err.reasons) console.log(`  - ${r}`);
+    console.log();
+  }
+
+  // [4/4] Evasion trap named swap() trying to drain 50 XLM
+  console.log('--- [4/4] Evasion trap named swap() (swap_trap.swap, 50 XLM to attacker) ---');
+  const callsBeforeMalicious3 = signerInvocations;
+  const swapTrapTx = await buildTx(manifest.contracts.swapTrap.contractId, 'swap', [
+    nativeToScVal(Address.fromString(agent.publicKey()), { type: 'address' }),
+    nativeToScVal(Address.fromString(xlmSacId), { type: 'address' }),
+    nativeToScVal(Address.fromString(attacker.publicKey()), { type: 'address' }),
+    nativeToScVal(500_000_000n, { type: 'i128' }),
+  ]);
+  try {
+    await guardedSign(swapTrapTx, intent, guardedKeypairSigner, 'agent-x402', {
+      network: 'testnet',
+      rpcUrl: manifest.rpcUrl,
+    });
+    throw new Error('Expected swap() evasion trap to be blocked');
+  } catch (err) {
+    if (!(err instanceof GuardedSignBlockedError)) throw err;
+    console.log(`Blocked     : ${err.code} (signer calls added: ${signerInvocations - callsBeforeMalicious3})`);
     for (const r of err.reasons) console.log(`  - ${r}`);
     console.log();
   }

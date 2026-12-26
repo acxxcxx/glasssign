@@ -133,7 +133,8 @@ summary:focus-visible,
 
 .tabs {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 4px 14px;
   border-bottom: 1px solid var(--divider);
   margin-bottom: 18px;
 }
@@ -144,7 +145,7 @@ summary:focus-visible,
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
   padding: 8px 0 10px;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--muted);
   cursor: pointer;
@@ -233,6 +234,22 @@ textarea {
 .btn-submit:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+
+.intent-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.enforcement-note {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.enforcement-note strong {
+  color: var(--text);
 }
 
 /* Compact scenario list */

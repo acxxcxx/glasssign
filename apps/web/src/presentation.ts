@@ -45,6 +45,13 @@ export function formatTokenAmount(raw: string, meta?: TokenMetadata): string {
   }
 }
 
+export function parseXlmToStroops(input: string): bigint | null {
+  const trimmed = input.trim();
+  if (!/^\d+(\.\d{1,7})?$/.test(trimmed)) return null;
+  const [whole, frac = ''] = trimmed.split('.');
+  return BigInt(whole!) * 10_000_000n + BigInt(frac.padEnd(7, '0'));
+}
+
 export function formatFeeXlm(stroops: string | undefined): string {
   if (!stroops) return '—';
   try {
@@ -293,6 +300,16 @@ export function describeFindingPlain(
     const target = node.contractId ? shortAddr(node.contractId) : 'smart account';
     return `Calls ${fn}() on ${target}, which can modify signers or authorization rules.`;
   }
+  if (finding.ruleId === 'R11_INTENT_VIOLATION') {
+    const primaryToken =
+      (finding.contractId && metadata.tokens[finding.contractId]) ||
+      Object.values(metadata.tokens)[0];
+    let text = finding.explanation.replace(/\b[GC][A-Z2-7]{55}\b/g, (addr) => shortAddr(addr));
+    if (primaryToken) {
+      text = text.replace(/\b(\d{6,})\b/g, (num) => formatTokenAmount(num, primaryToken));
+    }
+    return text;
+  }
   return finding.explanation;
 }
 
@@ -340,7 +357,7 @@ export function buildOutcomeSentence(
     return `You approve ${shortAddr(approveRow.spender)} to spend ${amtInline}.`;
   }
 
-  // 5. Token transfers (distinguish clean transfer vs hidden drain).
+  // 5. Token transfers (distinguish clean transfer, hidden drain, and intent violation).
   const transferRow = reconciled.rows.find((r) => r.kind === 'transfer');
   if (transferRow) {
     const meta = metadata.tokens[transferRow.contractId];
@@ -350,6 +367,10 @@ export function buildOutcomeSentence(
     );
     if (hiddenDrain) {
       return `A hidden call sends ${amt} to ${shortAddr(transferRow.to)}.`;
+    }
+    const intentViolation = dangerFindings.some((f) => f.ruleId === 'R11_INTENT_VIOLATION');
+    if (intentViolation) {
+      return `This transaction tries to send ${amt} to ${shortAddr(transferRow.to)}, outside your intent.`;
     }
     return `You send ${amt} to ${shortAddr(transferRow.to)}.`;
   }

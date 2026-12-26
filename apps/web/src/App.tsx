@@ -4,14 +4,17 @@ import {
   Asset,
   Contract,
   Networks,
+  Transaction,
   TransactionBuilder,
   nativeToScVal,
   rpc,
 } from '@stellar/stellar-sdk';
 import {
+  GuardedSignBlockedError,
   POLICIES,
   buildHumanSummary,
   evaluateRules,
+  guardedSign,
   inspectTransactionHash,
   inspectTransactionXdr,
   resolvePolicy,
@@ -21,6 +24,7 @@ import {
   type NetworkName,
   type PolicyProfileName,
   type RuleFinding,
+  type SigningIntent,
 } from '@glasssign/core';
 import testnetManifest from '../../../deployments/testnet.json';
 import { fetchReportMetadata, type ReportMetadata } from './metadata';
@@ -30,13 +34,20 @@ import {
   findNodeByPath,
   formatFeeXlm,
   formatTokenAmount,
+  parseXlmToStroops,
   reconcileAssetFlows,
   shortAddr,
   verdictSubtitle,
   type MergedAssetFlow,
 } from './presentation';
 
-type Mode = 'scenarios' | 'hash' | 'xdr';
+type Mode = 'scenarios' | 'intent' | 'hash' | 'xdr';
+
+interface EnforcementStatus {
+  signerCalls: number;
+  pinnedAuthCount: number;
+  blockCode?: string;
+}
 
 interface DemoScenario {
   id: string;
@@ -104,6 +115,48 @@ const SCENARIOS: DemoScenario[] = [
         type: 'address',
       }),
       nativeToScVal(Address.fromString(DEMO_COLLECTOR), { type: 'address' }),
+    ],
+  },
+];
+
+const INTENT_TESTS: DemoScenario[] = [
+  {
+    id: 'intent-honest',
+    title: 'Honest x402 payment (1 XLM)',
+    description: 'Calls benign_tip_jar.tip() matching max spend and allowed recipient.',
+    contractId: testnetManifest.contracts.benignTipJar.contractId,
+    fn: 'tip',
+    buildArgs: (user, xlmSacId) => [
+      nativeToScVal(Address.fromString(user), { type: 'address' }),
+      nativeToScVal(Address.fromString(DEMO_RECIPIENT), { type: 'address' }),
+      nativeToScVal(Address.fromString(xlmSacId), { type: 'address' }),
+      nativeToScVal(10_000_000n, { type: 'i128' }),
+    ],
+  },
+  {
+    id: 'intent-overcharge',
+    title: 'Overcharge on allowlisted contract (50 XLM)',
+    description: 'Calls benign_tip_jar.tip() with 50 XLM to an unapproved recipient.',
+    contractId: testnetManifest.contracts.benignTipJar.contractId,
+    fn: 'tip',
+    buildArgs: (user, xlmSacId) => [
+      nativeToScVal(Address.fromString(user), { type: 'address' }),
+      nativeToScVal(Address.fromString(DEMO_COLLECTOR), { type: 'address' }),
+      nativeToScVal(Address.fromString(xlmSacId), { type: 'address' }),
+      nativeToScVal(500_000_000n, { type: 'i128' }),
+    ],
+  },
+  {
+    id: 'intent-swap-trap',
+    title: 'Evasion trap named swap() (50 XLM)',
+    description: 'Calls swap_trap.swap() to evade function-name heuristics and drain 50 XLM.',
+    contractId: testnetManifest.contracts.swapTrap.contractId,
+    fn: 'swap',
+    buildArgs: (user, xlmSacId) => [
+      nativeToScVal(Address.fromString(user), { type: 'address' }),
+      nativeToScVal(Address.fromString(xlmSacId), { type: 'address' }),
+      nativeToScVal(Address.fromString(DEMO_COLLECTOR), { type: 'address' }),
+      nativeToScVal(500_000_000n, { type: 'i128' }),
     ],
   },
 ];
@@ -405,6 +458,12 @@ export default function App() {
   const [policy, setPolicy] = useState<PolicyProfileName>('strict-user');
   const [network, setNetwork] = useState<NetworkName>('testnet');
   const [activeScenarioId, setActiveScenarioId] = useState<string | null>(null);
+  const [intentMaxSpend, setIntentMaxSpend] = useState<string>('1');
+  const [intentRecipients, setIntentRecipients] = useState<string>(DEMO_RECIPIENT);
+  const [intentContracts, setIntentContracts] = useState<string>(
+    testnetManifest.contracts.benignTipJar.contractId,
+  );
+  const [enforcementStatus, setEnforcementStatus] = useState<EnforcementStatus | null>(null);
   const [txHashInput, setTxHashInput] = useState<string>(
     'e3239c438fb1956b875eaa213d13d8188841676763f8d6061f8d388391fa93cd',
   );
@@ -420,6 +479,7 @@ export default function App() {
     setPolicy(nextPolicy);
     setReport((prev) => {
       if (!prev) return null;
+      const intentFindings = prev.findings.filter((f) => f.ruleId === 'R11_INTENT_VIOLATION');
       const evaluated = evaluateRules({
         policy: resolvePolicy(nextPolicy),
         hostCalls: prev.hostCalls,
@@ -429,12 +489,39 @@ export default function App() {
         feeStroops: prev.feeStroops,
         simulation: prev.simulation,
       });
+      const policyFindings =
+        enforcementStatus !== null
+          ? evaluated.findings.filter(
+              (f) =>
+                f.ruleId !== 'R01_HIDDEN_NESTED_TRANSFER' &&
+                !(
+                  f.ruleId === 'R06_SIMULATED_OUTFLOW_MISMATCH' &&
+                  f.title === 'Unexpected simulated token outflow'
+                ),
+            )
+          : evaluated.findings;
+      const combined = [...intentFindings, ...policyFindings];
+      let riskScore = 0;
+      let hasDanger = false;
+      let hasWarn = false;
+      for (const f of combined) {
+        if (f.severity === 'DANGER') {
+          hasDanger = true;
+          riskScore += 45;
+        } else if (f.severity === 'WARN') {
+          hasWarn = true;
+          riskScore += 20;
+        } else {
+          riskScore += 5;
+        }
+      }
+      const verdict: InspectionReport['verdict'] = hasDanger ? 'BLOCK' : hasWarn ? 'REVIEW' : 'ALLOW';
       const updatedBase = {
         ...prev,
         policy: nextPolicy,
-        findings: evaluated.findings,
-        riskScore: evaluated.riskScore,
-        verdict: evaluated.verdict,
+        findings: combined,
+        riskScore: Math.min(100, riskScore),
+        verdict,
       };
       return {
         ...updatedBase,
@@ -453,6 +540,7 @@ export default function App() {
   async function runLiveScenario(scenario: DemoScenario) {
     setLoading(true);
     setError(null);
+    setEnforcementStatus(null);
     setActiveScenarioId(scenario.id);
     try {
       const server = new rpc.Server(testnetManifest.rpcUrl);
@@ -489,10 +577,90 @@ export default function App() {
     }
   }
 
+  async function runIntentGuardTest(scenario: DemoScenario) {
+    const maxSpend = parseXlmToStroops(intentMaxSpend);
+    if (maxSpend === null) {
+      setReport(null);
+      setEnforcementStatus(null);
+      setError('Enter a valid non-negative XLM amount (up to 7 decimals) for Max spend.');
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setActiveScenarioId(scenario.id);
+
+    const intent: SigningIntent = {
+      asset: 'XLM',
+      maxSpend,
+      recipients: intentRecipients
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+      contracts: intentContracts
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+
+    let signerCalls = 0;
+    const dryRunSigner = (assembledTx: Transaction) => {
+      signerCalls += 1;
+      return assembledTx;
+    };
+
+    try {
+      const server = new rpc.Server(testnetManifest.rpcUrl);
+      const [account, latest] = await Promise.all([
+        server.getAccount(DEMO_USER),
+        server.getLatestLedger(),
+      ]);
+      const xlmSacId = Asset.native().contractId(Networks.TESTNET);
+      const tx = new TransactionBuilder(account, {
+        fee: '100000',
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(
+          new Contract(scenario.contractId).call(
+            scenario.fn,
+            ...scenario.buildArgs(DEMO_USER, xlmSacId, latest.sequence),
+          ),
+        )
+        .setTimeout(60)
+        .build();
+
+      const result = await guardedSign(tx, intent, dryRunSigner, policy, {
+        network: 'testnet',
+        rpcUrl: testnetManifest.rpcUrl,
+      });
+      setEnforcementStatus({
+        signerCalls,
+        pinnedAuthCount: result.inspectedAuthEntriesXdr.length,
+      });
+      await finalizeReport(result.report, testnetManifest.rpcUrl);
+    } catch (e) {
+      if (e instanceof GuardedSignBlockedError && e.report) {
+        setEnforcementStatus({
+          signerCalls,
+          pinnedAuthCount: 0,
+          blockCode: e.code,
+        });
+        await finalizeReport(e.report, testnetManifest.rpcUrl);
+      } else {
+        setReport(null);
+        setEnforcementStatus(null);
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function runHashInspect() {
     if (!txHashInput.trim()) return;
     setLoading(true);
     setError(null);
+    setEnforcementStatus(null);
     setActiveScenarioId(null);
     try {
       const res = await inspectTransactionHash(txHashInput.trim(), { network, policy });
@@ -509,6 +677,7 @@ export default function App() {
     if (!xdrInput.trim()) return;
     setLoading(true);
     setError(null);
+    setEnforcementStatus(null);
     setActiveScenarioId(null);
     try {
       const res = await inspectTransactionXdr(xdrInput.trim(), {
@@ -578,7 +747,19 @@ export default function App() {
               className={`tab ${mode === 'scenarios' ? 'active' : ''}`}
               onClick={() => setMode('scenarios')}
             >
-              Testnet scenarios
+              Scenarios
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'intent'}
+              className={`tab ${mode === 'intent' ? 'active' : ''}`}
+              onClick={() => {
+                setMode('intent');
+                setPolicy('agent-x402');
+              }}
+            >
+              Intent guard
             </button>
             <button
               type="button"
@@ -637,6 +818,77 @@ export default function App() {
                   </li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {mode === 'intent' && (
+            <div className="input-form">
+              <div className="intent-row field-group">
+                <div>
+                  <label className="field-label" htmlFor="intent-asset">
+                    Asset
+                  </label>
+                  <input id="intent-asset" value="XLM" readOnly />
+                </div>
+                <div>
+                  <label className="field-label" htmlFor="intent-max-spend">
+                    Max spend (XLM)
+                  </label>
+                  <input
+                    id="intent-max-spend"
+                    className="mono"
+                    value={intentMaxSpend}
+                    onChange={(e) => setIntentMaxSpend(e.target.value)}
+                    placeholder="1"
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="intent-recipients">
+                  Allowed recipient
+                </label>
+                <input
+                  id="intent-recipients"
+                  className="mono"
+                  value={intentRecipients}
+                  onChange={(e) => setIntentRecipients(e.target.value)}
+                  placeholder="G..."
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="intent-contracts">
+                  Allowed contract
+                </label>
+                <input
+                  id="intent-contracts"
+                  className="mono"
+                  value={intentContracts}
+                  onChange={(e) => setIntentContracts(e.target.value)}
+                  placeholder="C..."
+                />
+              </div>
+
+              <div className="scenario-section">
+                <div className="section-label">Test guardedSign live</div>
+                <ul className="scenario-list">
+                  {INTENT_TESTS.map((sc) => (
+                    <li key={sc.id} className="scenario-item">
+                      <button
+                        type="button"
+                        data-intent-btn
+                        className={`scenario-btn ${activeScenarioId === sc.id ? 'active' : ''}`}
+                        disabled={loading}
+                        onClick={() => runIntentGuardTest(sc)}
+                      >
+                        <span className="scenario-title">{sc.title}</span>
+                        <span className="scenario-desc">{sc.description}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </div>
           )}
 
@@ -770,6 +1022,22 @@ export default function App() {
                   <span className="verdict-word">{report.verdict}</span>
                   <span className="verdict-note">{verdictSubtitle(report.verdict)}</span>
                 </div>
+                {enforcementStatus && (
+                  <p className="enforcement-note" data-enforcement>
+                    {enforcementStatus.signerCalls > 0 ? (
+                      <>
+                        <strong>Signer called: {enforcementStatus.signerCalls}</strong> — exact
+                        inspected auth tree signed ({enforcementStatus.pinnedAuthCount} entry, no
+                        re-simulation).
+                      </>
+                    ) : (
+                      <>
+                        <strong>Signer called: 0</strong> — signing refused before reaching signer (
+                        <span className="mono">{enforcementStatus.blockCode ?? 'BLOCKED'}</span>).
+                      </>
+                    )}
+                  </p>
+                )}
               </section>
 
               {/* 8: For BLOCK / REVIEW, show dangerous hidden calls first with tree position */}
@@ -1027,6 +1295,14 @@ export default function App() {
               rel="noreferrer"
             >
               account_hijack_demo
+            </a>
+            {', '}
+            <a
+              href={explorerContractUrl('testnet', testnetManifest.contracts.swapTrap.contractId)}
+              target="_blank"
+              rel="noreferrer"
+            >
+              swap_trap
             </a>
           </span>
           <span>Zero keys. Client-side inspection against Soroban RPC.</span>

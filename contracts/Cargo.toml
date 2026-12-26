@@ -5,6 +5,7 @@ members = [
     "airdrop-trap",
     "mock-smart-account",
     "account-hijack-demo",
+    "swap-trap",
 ]
 
 [workspace.dependencies]

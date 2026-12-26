@@ -6,8 +6,8 @@ Clear-signing enforcement and transaction inspection for Stellar Soroban (Protoc
 
 - `packages/core` (`@glasssign/core`): zero-key TypeScript library with `guardedSign` and `inspectTransactionXdr`.
 - `packages/cli` (`@glasssign/cli`): CLI inspector (`--xdr`, `--auth`, `--tx-hash`) and live Stellar Testnet demos (`demo:x402`, `demo`).
-- `apps/web`: client-side transaction inspector (no backend; talks directly to Soroban RPC).
-- `contracts/`: four Soroban Rust contracts (`soroban-sdk 30.1.0`, `wasm32v1-none`) deployed on Stellar Testnet.
+- `apps/web`: client-side transaction inspector and live `guardedSign` Intent Guard (no backend; talks directly to Soroban RPC).
+- `contracts/`: five Soroban Rust contracts (`soroban-sdk 30.1.0`, `wasm32v1-none`) deployed on Stellar Testnet.
 
 **Testnet demo contracts only.** Independent open-source software, not affiliated with, sponsored, or endorsed by the Stellar Development Foundation.
 
@@ -107,6 +107,7 @@ All contract IDs and deployment transactions are recorded in [`deployments/testn
 | `airdrop-trap` | `CCGFXFPUGJ4M4LJYBQCZJRF2KU6UELKLP34Z33AMLYTZBCU6D4WPWTZ7` | [ef1bae6d…](https://stellar.expert/explorer/testnet/tx/ef1bae6ddabcaf4ce2a812116cd75ab1725455d1fddb1b5b5cb54d2361e235a5) |
 | `mock-smart-account` | `CB5TVCUNTL2OQ3TPHXZD5PB4OHG7OEMNEZQ27HI6UQMQ3B37QL4RNHZI` | [606b87fc…](https://stellar.expert/explorer/testnet/tx/606b87fcc44c78eb895ad43c5badfb60d88f12f3cd1cede62900bd02768c1436) |
 | `account-hijack-demo` | `CDBGR7EZNDYV7XSQFRZTRG225HMKMNTKSWSDMWNJXJFYK6RVYOUOXIBY` | [1a9a49bb…](https://stellar.expert/explorer/testnet/tx/1a9a49bbc02750f00063f7467f850d84c6df6db878929135710b76286bab01a3) |
+| `swap-trap` | `CCYRXXPTO4F4FJP42U6XLHLDOXHPXJ7MUQTXAY22GL2ZLMGUJHWVIGQW` | [79c1456b…](https://stellar.expert/explorer/testnet/tx/79c1456b8373e6cb88bf4d5b04802761d003a95e60308cbba327690e0567d7ff) |
 
 ### Confirmed live Testnet demo transactions
 
