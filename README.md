@@ -2,6 +2,8 @@
 
 Clear-signing enforcement and transaction inspection for Stellar Soroban (Protocol 30).
 
+**Live Web Inspector & Intent Guard:** https://acxxcxx.github.io/glasssign/ (pure client-side; talks directly to Stellar Testnet RPC, zero keys).
+
 `guardedSign(tx, intent, signer, policy)` simulates a transaction once against Soroban RPC, checks every authorization tree node and simulated event against an explicit spend intent (`{ asset, maxSpend, recipients, contracts }`) without relying on function names, refuses to call the signer on any violation or error, and signs the exact assembled authorization entries without re-simulating.
 
 - `packages/core` (`@glasssign/core`): zero-key TypeScript library with `guardedSign` and `inspectTransactionXdr`.
@@ -111,7 +113,7 @@ All contract IDs and deployment transactions are recorded in [`deployments/testn
 
 ### Confirmed live Testnet demo transactions
 
-- **x402 agent payment (`npm run demo:x402`, signed via `guardedSign`):** [af5bd50eb4f75fe058598ba06082c1d8304df2550713a66956b8673c4167897b](https://stellar.expert/explorer/testnet/tx/af5bd50eb4f75fe058598ba06082c1d8304df2550713a66956b8673c4167897b)
+- **x402 agent payment (`npm run demo:x402`, signed via `guardedSign`):** [06869f00048fa755ba321fc14778a1551bdcb85a4f5ce8e0e4a12f117722a7e5](https://stellar.expert/explorer/testnet/tx/06869f00048fa755ba321fc14778a1551bdcb85a4f5ce8e0e4a12f117722a7e5) (earlier run: [af5bd50e…](https://stellar.expert/explorer/testnet/tx/af5bd50eb4f75fe058598ba06082c1d8304df2550713a66956b8673c4167897b))
 - **Benign tip (`npm run demo`):** [e3239c438fb1956b875eaa213d13d8188841676763f8d6061f8d388391fa93cd](https://stellar.expert/explorer/testnet/tx/e3239c438fb1956b875eaa213d13d8188841676763f8d6061f8d388391fa93cd)
 
 ## License
