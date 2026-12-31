@@ -4,7 +4,13 @@ Clear-signing enforcement and transaction inspection for Stellar Soroban (Protoc
 
 **Live Web Inspector & Intent Guard:** https://acxxcxx.github.io/glasssign/ (pure client-side; talks directly to Stellar Testnet RPC, zero keys).
 
-`guardedSign(tx, intent, signer, policy)` simulates a transaction once against Soroban RPC, checks every authorization tree node and simulated event against an explicit spend intent (`{ asset, maxSpend, recipients, contracts }`) without relying on function names, refuses to call the signer on any violation or error, and signs the exact assembled authorization entries without re-simulating.
+`guardedSign(tx, intent, signer, policy)` simulates a transaction once against Soroban RPC, checks every authorization tree node and simulated event against an explicit spend intent (`{ asset, maxSpend, recipients, contracts }`) without relying on function names, refuses to call the signer on any violation or error, and verifies post-sign that the returned transaction matches the exact inspected canonical payload (classic payments and Protocol 30 Soroban transactions alike).
+
+### Why GlassSign (beyond a passive clear-signing UI)
+
+- **Active pre-sign enforcement for agents & x402 flows:** throws `GuardedSignBlockedError` before invoking the signer on any intent violation, policy block, parse error, or simulation failure.
+- **Full post-sign tamper protection:** pins the canonical unsigned transaction payload (classic ops, fees, memo, `timeBounds`/`cond`, `op.source`, `sorobanData`, auth trees, credential types, nonces, expiration ledgers, and delegate structure) and rejects any swap or malformed signer return (`AUTH_SWAP_DETECTED`).
+- **Verified end-to-end:** 20 core + 2 CLI + 5 web + 5 Soroban Rust contract tests, plus a live zero-key client-side inspector on Stellar Testnet.
 
 - `packages/core` (`@glasssign/core`): zero-key TypeScript library with `guardedSign` and `inspectTransactionXdr`.
 - `packages/cli` (`@glasssign/cli`): CLI inspector (`--xdr`, `--auth`, `--tx-hash`) and live Stellar Testnet demos (`demo:x402`, `demo`).
@@ -86,7 +92,7 @@ cargo test --manifest-path contracts/Cargo.toml --lib
 
 ## How enforcement works
 
-1. **Single simulation & auth-entry pinning:** `guardedSign` simulates once, assembles the transaction from that exact simulation result, snapshots the assembled host functions and `SorobanAuthorizationEntry` trees, and passes that exact assembled transaction to `signer`. It never calls `prepareTransaction` or re-simulates between check and signature, and verifies post-sign that the signer did not swap operations or auth invocation trees (`AUTH_SWAP_DETECTED`).
+1. **Single simulation & canonical payload pinning:** `guardedSign` simulates once, assembles the transaction from that exact simulation result, snapshots the canonical unsigned transaction payload (`v0:`/`v1:` — source account, fee, sequence number, `cond`/`timeBounds`, memo, every classic and Soroban operation including `op.source`, `sorobanData`, auth trees, credential types, addresses, nonces, expiration ledgers, and delegate structure, stripping only Soroban address-credential signatures for comparison), and passes a fresh clone to `signer`. It never re-simulates between check and signature. Post-sign, it validates `networkPassphrase`, rejects `FeeBumpTransaction` objects and malformed XDR, re-parses the returned transaction from `signedXdr`, verifies the canonical payload matches byte-for-byte, and enforces an exact `tx.hash()` match whenever no Soroban address credentials are present (`AUTH_SWAP_DETECTED`).
 2. **Default-deny intent matching (no function-name trust):** Every classic operation, Soroban host call, auth-tree node (all depths), and simulated contract event is checked against `{ asset, maxSpend, recipients, contracts }`. A trap named `swap()` or `tip()` cannot evade enforcement by using a benign function name.
 3. **Fail closed:** Malformed XDR, RPC errors, failed simulations, or pre-stuffed auth mismatches abort immediately without invoking `signer`.
 4. **Policy profiles (`strict-user`, `agent-x402`, `treasury-multisig`):** Layered with intent checks to enforce fee ceilings, auth-tree depth limits, expiration horizons, and classic/smart-account protections (`R01`–`R11`).
