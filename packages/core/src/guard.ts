@@ -504,47 +504,193 @@ export function evaluateIntent(input: EvaluateIntentInput): RuleFinding[] {
   return findings;
 }
 
+function normalizeDelegateSignature(
+  delegate: xdr.SorobanDelegateSignature,
+): xdr.SorobanDelegateSignature {
+  return new xdr.SorobanDelegateSignature({
+    address: delegate.address,
+    signature: xdr.ScVal.scvVoid(),
+    nestedDelegates: delegate.nestedDelegates.map(normalizeDelegateSignature),
+  });
+}
+
+function normalizeAddressCredentials(
+  creds: xdr.SorobanAddressCredentials,
+): xdr.SorobanAddressCredentials {
+  return new xdr.SorobanAddressCredentials({
+    address: creds.address,
+    nonce: creds.nonce,
+    signatureExpirationLedger: creds.signatureExpirationLedger,
+    signature: xdr.ScVal.scvVoid(),
+  });
+}
+
+function normalizeAuthEntryForComparison(
+  entry: xdr.SorobanAuthorizationEntry,
+): xdr.SorobanAuthorizationEntry {
+  const creds = entry.credentials;
+  let normalizedCreds: xdr.SorobanCredentials;
+  if (creds.type === 'sorobanCredentialsSourceAccount') {
+    normalizedCreds = creds;
+  } else if (creds.type === 'sorobanCredentialsAddress') {
+    normalizedCreds = xdr.SorobanCredentials.sorobanCredentialsAddress(
+      normalizeAddressCredentials(creds.address),
+    );
+  } else if (creds.type === 'sorobanCredentialsAddressV2') {
+    normalizedCreds = xdr.SorobanCredentials.sorobanCredentialsAddressV2(
+      normalizeAddressCredentials(creds.addressV2),
+    );
+  } else if (creds.type === 'sorobanCredentialsAddressWithDelegates') {
+    normalizedCreds = xdr.SorobanCredentials.sorobanCredentialsAddressWithDelegates(
+      new xdr.SorobanAddressCredentialsWithDelegates({
+        addressCredentials: normalizeAddressCredentials(
+          creds.addressWithDelegates.addressCredentials,
+        ),
+        delegates: creds.addressWithDelegates.delegates.map(normalizeDelegateSignature),
+      }),
+    );
+  } else {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Unsupported Soroban credential variant in authorization entry.',
+    ]);
+  }
+  return new xdr.SorobanAuthorizationEntry({
+    credentials: normalizedCreds,
+    rootInvocation: entry.rootInvocation,
+  });
+}
+
+// Serializes the inner unsigned transaction payload while stripping only Soroban
+// address-credential signatures, so every other byte (classic ops, memo, fees,
+// timeBounds/cond, op.source, sorobanData, nonces, expiration ledgers) is pinned.
+function canonicalUnsignedTxPayloadXdr(envelopeXdr: string): string {
+  const env = xdr.TransactionEnvelope.fromXDR(envelopeXdr, 'base64');
+  if (env.type === 'envelopeTypeTxV0') {
+    return `v0:${env.v0.tx.toXDR('base64')}`;
+  }
+  if (env.type !== 'envelopeTypeTx') {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signer returned a non-Transaction envelope instead of the inspected Transaction.',
+    ]);
+  }
+  const inner = env.v1.tx;
+  const operations = inner.operations.map((op) => {
+    if (op.body.type !== 'invokeHostFunction') {
+      return op;
+    }
+    const ihf = op.body.invokeHostFunctionOp;
+    return new xdr.Operation({
+      sourceAccount: op.sourceAccount,
+      body: xdr.OperationBody.invokeHostFunction(
+        new xdr.InvokeHostFunctionOp({
+          hostFunction: ihf.hostFunction,
+          auth: ihf.auth.map(normalizeAuthEntryForComparison),
+        }),
+      ),
+    });
+  });
+  return `v1:${new xdr.Transaction({
+    sourceAccount: inner.sourceAccount,
+    fee: inner.fee,
+    seqNum: inner.seqNum,
+    cond: inner.cond,
+    memo: inner.memo,
+    operations,
+    ext: inner.ext,
+  }).toXDR('base64')}`;
+}
+
+function hasAddressCredentials(entries: xdr.SorobanAuthorizationEntry[]): boolean {
+  return entries.some((entry) => entry.credentials.type !== 'sorobanCredentialsSourceAccount');
+}
+
+function txHashHex(tx: Transaction): string {
+  const bytes = tx.hash();
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function parseSignerReturnedXdr(xdrStr: string, networkPassphrase: string): Transaction {
+  let parsed: Transaction | FeeBumpTransaction;
+  try {
+    parsed = TransactionBuilder.fromXDR(xdrStr, networkPassphrase);
+  } catch (err) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      `Signer returned invalid transaction XDR: ${formatUnknownError(err)}`,
+    ]);
+  }
+  if (parsed instanceof FeeBumpTransaction) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signer returned a FeeBumpTransaction instead of the inspected Transaction.',
+    ]);
+  }
+  return parsed;
+}
+
 async function invokeSigner(
   signer: GuardedSigner,
-  assembledTx: Transaction,
+  assembledXdr: string,
   networkPassphrase: string,
 ): Promise<Transaction> {
   if (typeof signer === 'function') {
-    const out = await signer(assembledTx);
+    const clonedForSigner = TransactionBuilder.fromXDR(
+      assembledXdr,
+      networkPassphrase,
+    ) as Transaction;
+    const out = await signer(clonedForSigner);
     if (typeof out === 'string') {
-      const parsed = TransactionBuilder.fromXDR(out, networkPassphrase);
-      if (parsed instanceof FeeBumpTransaction) {
-        throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
-          'Signer returned a FeeBumpTransaction instead of the inspected Transaction.',
-        ]);
-      }
-      return parsed;
+      return parseSignerReturnedXdr(out, networkPassphrase);
+    }
+    if (!(out instanceof Transaction)) {
+      throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+        'Signer did not return a Stellar Transaction instance.',
+      ]);
     }
     return out;
   }
 
   if ('signTransaction' in signer && typeof signer.signTransaction === 'function') {
-    const signedXdr = await signer.signTransaction(assembledTx.toXDR(), { networkPassphrase });
-    const parsed = TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
-    if (parsed instanceof FeeBumpTransaction) {
-      throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
-        'Signer returned a FeeBumpTransaction instead of the inspected Transaction.',
-      ]);
-    }
-    return parsed;
+    const signedXdr = await signer.signTransaction(assembledXdr, { networkPassphrase });
+    return parseSignerReturnedXdr(signedXdr, networkPassphrase);
   }
 
   // Stellar Keypair-compatible signer.
-  const cloned = TransactionBuilder.fromXDR(assembledTx.toXDR(), networkPassphrase) as Transaction;
+  const cloned = TransactionBuilder.fromXDR(assembledXdr, networkPassphrase) as Transaction;
   cloned.sign(signer as Parameters<Transaction['sign']>[0]);
   return cloned;
 }
 
 function assertSignedMatchesInspected(
   signedTx: Transaction,
+  signedXdr: string,
+  expectedNetworkPassphrase: string,
+  inspectedCanonicalPayloadXdr: string,
+  inspectedHashHex: string,
+  requireExactHash: boolean,
   inspectedHostFnsXdr: string[],
   inspectedEntries: xdr.SorobanAuthorizationEntry[],
 ): void {
+  if (signedTx.networkPassphrase !== expectedNetworkPassphrase) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signed transaction network passphrase differs from the inspected transaction.',
+    ]);
+  }
+
+  if (canonicalUnsignedTxPayloadXdr(signedXdr) !== inspectedCanonicalPayloadXdr) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signed transaction differs from the inspected transaction.',
+    ]);
+  }
+
+  if (requireExactHash && txHashHex(signedTx) !== inspectedHashHex) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signed transaction hash differs from the inspected transaction.',
+    ]);
+  }
+
   const signedHostFns = extractHostFunctionXdrs(signedTx);
   if (
     signedHostFns.length !== inspectedHostFnsXdr.length ||
@@ -563,19 +709,11 @@ function assertSignedMatchesInspected(
   }
 
   for (let i = 0; i < inspectedEntries.length; i++) {
-    const before = inspectedEntries[i]!;
-    const after = signedEntries[i]!;
-    if (before.rootInvocation.toXDR('base64') !== after.rootInvocation.toXDR('base64')) {
+    const before = normalizeAuthEntryForComparison(inspectedEntries[i]!);
+    const after = normalizeAuthEntryForComparison(signedEntries[i]!);
+    if (before.toXDR('base64') !== after.toXDR('base64')) {
       throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
-        `Authorization entry #${i} invocation tree changed between inspection and signing.`,
-      ]);
-    }
-    if (
-      before.credentials.type === 'sorobanCredentialsSourceAccount' &&
-      after.credentials.type !== 'sorobanCredentialsSourceAccount'
-    ) {
-      throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
-        `Authorization entry #${i} credential type changed during signing.`,
+        `Authorization entry #${i} changed between inspection and signing.`,
       ]);
     }
   }
@@ -719,9 +857,12 @@ export async function guardedSign(
     };
   }
 
-  // 3. Snapshot exact assembled auth entries and decode the assembled transaction.
+  // 3. Snapshot exact assembled payload and auth entries, then decode.
   const assembledXdr = assembledTx.toXDR();
+  const inspectedCanonicalPayloadXdr = canonicalUnsignedTxPayloadXdr(assembledXdr);
+  const inspectedHashHex = txHashHex(assembledTx);
   const inspectedRawEntries = extractRawAuthEntries(assembledTx);
+  const requireExactHash = !isSoroban || !hasAddressCredentials(inspectedRawEntries);
   const inspectedAuthEntriesXdr = inspectedRawEntries.map((e) => e.toXDR('base64'));
   const inspectedHostFnsXdr = extractHostFunctionXdrs(assembledTx);
 
@@ -807,14 +948,37 @@ export async function guardedSign(
   }
 
   // 5. Sign ONLY the exact inspected assembled transaction (never re-simulate).
-  const signedTx = await invokeSigner(signer, assembledTx, networkPassphrase);
+  const signedTx = await invokeSigner(signer, assembledXdr, networkPassphrase);
+  if (signedTx.networkPassphrase !== networkPassphrase) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      'Signed transaction network passphrase differs from the inspected transaction.',
+    ]);
+  }
+  let signedXdr: string;
+  try {
+    signedXdr = signedTx.toXDR();
+  } catch (err) {
+    throw new GuardedSignBlockedError('AUTH_SWAP_DETECTED', [
+      `Signer returned a Transaction that failed XDR serialization: ${formatUnknownError(err)}`,
+    ]);
+  }
+  const canonicalSignedTx = parseSignerReturnedXdr(signedXdr, networkPassphrase);
 
-  // 6. Verify the signer did not swap host functions or auth invocation trees.
-  assertSignedMatchesInspected(signedTx, inspectedHostFnsXdr, inspectedRawEntries);
+  // 6. Verify the signer did not swap or tamper with any field of the inspected transaction.
+  assertSignedMatchesInspected(
+    canonicalSignedTx,
+    signedXdr,
+    networkPassphrase,
+    inspectedCanonicalPayloadXdr,
+    inspectedHashHex,
+    requireExactHash,
+    inspectedHostFnsXdr,
+    inspectedRawEntries,
+  );
 
   return {
-    signedXdr: signedTx.toXDR(),
-    signedTx,
+    signedXdr,
+    signedTx: canonicalSignedTx,
     assembledXdr,
     inspectedAuthEntriesXdr,
     report,

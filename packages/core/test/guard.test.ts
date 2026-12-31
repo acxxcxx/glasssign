@@ -5,7 +5,9 @@ import {
   Asset,
   Contract,
   Keypair,
+  Memo,
   Networks,
+  Operation,
   Transaction,
   TransactionBuilder,
   nativeToScVal,
@@ -456,12 +458,40 @@ describe('guardedSign enforcement layer', () => {
     const evilAuth = makeSourceAuthEntry(makeContractInvocation(SERVICE_CONTRACT, 'pay', args, [evilSub]));
 
     const swappingSigner = vi.fn(async (assembledTx: Transaction) => {
-      const op = assembledTx.operations[0]!;
-      if (op.type === 'invokeHostFunction') {
-        op.auth = [evilAuth];
-      }
-      assembledTx.sign(AGENT);
-      return assembledTx;
+      const env = xdr.TransactionEnvelope.fromXDR(assembledTx.toXDR(), 'base64');
+      if (env.type !== 'envelopeTypeTx') throw new Error('expected v1 tx');
+      const inner = env.v1.tx;
+      const op0 = inner.operations[0]!;
+      if (op0.body.type !== 'invokeHostFunction') throw new Error('expected invokeHostFunction');
+      const nextOp = new xdr.Operation({
+        sourceAccount: op0.sourceAccount,
+        body: xdr.OperationBody.invokeHostFunction(
+          new xdr.InvokeHostFunctionOp({
+            hostFunction: op0.body.invokeHostFunctionOp.hostFunction,
+            auth: [evilAuth],
+          }),
+        ),
+      });
+      const swappedEnv = xdr.TransactionEnvelope.envelopeTypeTx(
+        new xdr.TransactionV1Envelope({
+          tx: new xdr.Transaction({
+            sourceAccount: inner.sourceAccount,
+            fee: inner.fee,
+            seqNum: inner.seqNum,
+            cond: inner.cond,
+            memo: inner.memo,
+            operations: [nextOp],
+            ext: inner.ext,
+          }),
+          signatures: [],
+        }),
+      );
+      const parsed = TransactionBuilder.fromXDR(
+        swappedEnv.toXDR('base64'),
+        Networks.TESTNET,
+      ) as Transaction;
+      parsed.sign(AGENT);
+      return parsed;
     });
 
     await expect(
@@ -469,6 +499,268 @@ describe('guardedSign enforcement layer', () => {
         network: 'testnet',
         simulate: async () =>
           makeSimSuccess([legitAuth], [makeTransferEvent(XLM_SAC, AGENT.publicKey(), MERCHANT, 10_000_000n)]),
+      }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+  });
+
+  it('signs a matching classic payment and blocks classic payment swaps', async () => {
+    const legitTx = new TransactionBuilder(new Account(AGENT.publicKey(), '100'), {
+      fee: '100',
+      networkPassphrase: Networks.TESTNET,
+    })
+      .addOperation(
+        Operation.payment({
+          destination: MERCHANT,
+          asset: Asset.native(),
+          amount: '1',
+        }),
+      )
+      .setTimeout(60)
+      .build();
+
+    const ok = await guardedSign(legitTx, baseIntent(), AGENT, 'agent-x402', {
+      network: 'testnet',
+    });
+    expect(ok.report.verdict).toBe('ALLOW');
+    expect(ok.signedTx.signatures).toHaveLength(1);
+
+    // Malicious signer swaps 1 XLM -> MERCHANT into 5000 XLM -> ATTACKER.
+    const evilPaymentSigner = vi.fn(async () => {
+      const evilTx = new TransactionBuilder(new Account(AGENT.publicKey(), '100'), {
+        fee: '100',
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(
+          Operation.payment({
+            destination: ATTACKER,
+            asset: Asset.native(),
+            amount: '5000',
+          }),
+        )
+        .setTimeout(60)
+        .build();
+      evilTx.sign(AGENT);
+      return evilTx;
+    });
+
+    await expect(
+      guardedSign(legitTx, baseIntent(), evilPaymentSigner, 'agent-x402', {
+        network: 'testnet',
+      }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+
+    // Malicious signer swaps classic payment into an accountMerge hijack.
+    const evilMergeSigner = vi.fn(async () => {
+      const mergeTx = new TransactionBuilder(new Account(AGENT.publicKey(), '100'), {
+        fee: '100',
+        networkPassphrase: Networks.TESTNET,
+      })
+        .addOperation(Operation.accountMerge({ destination: ATTACKER }))
+        .setTimeout(60)
+        .build();
+      mergeTx.sign(AGENT);
+      return mergeTx.toXDR();
+    });
+
+    await expect(
+      guardedSign(legitTx, baseIntent(), evilMergeSigner, 'agent-x402', {
+        network: 'testnet',
+      }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+  });
+
+  it('blocks Soroban memo/timeBounds/networkPassphrase/FeeBump swaps after inspection', async () => {
+    const args = [
+      nativeToScVal(Address.fromString(AGENT.publicKey()), { type: 'address' }),
+      nativeToScVal(Address.fromString(MERCHANT), { type: 'address' }),
+      nativeToScVal(10_000_000n, { type: 'i128' }),
+    ];
+    const tx = buildSorobanTx(SERVICE_CONTRACT, 'pay', args);
+    const sub = makeContractInvocation(XLM_SAC, 'transfer', [
+      nativeToScVal(Address.fromString(AGENT.publicKey()), { type: 'address' }),
+      nativeToScVal(Address.fromString(MERCHANT), { type: 'address' }),
+      nativeToScVal(10_000_000n, { type: 'i128' }),
+    ]);
+    const authEntry = makeSourceAuthEntry(makeContractInvocation(SERVICE_CONTRACT, 'pay', args, [sub]));
+    const sim = async () =>
+      makeSimSuccess([authEntry], [makeTransferEvent(XLM_SAC, AGENT.publicKey(), MERCHANT, 10_000_000n)]);
+
+    // Tamper memo while keeping source, sequence, fee, host function, and auth identical.
+    const memoSwapSigner = vi.fn(async (assembledTx: Transaction) => {
+      const env = xdr.TransactionEnvelope.fromXDR(assembledTx.toXDR(), 'base64');
+      if (env.type !== 'envelopeTypeTx') throw new Error('expected v1 tx');
+      const inner = env.v1.tx;
+      const tampered = xdr.TransactionEnvelope.envelopeTypeTx(
+        new xdr.TransactionV1Envelope({
+          tx: new xdr.Transaction({
+            sourceAccount: inner.sourceAccount,
+            fee: inner.fee,
+            seqNum: inner.seqNum,
+            cond: inner.cond,
+            memo: Memo.text('attacker-cex-tag').toXDRObject(),
+            operations: inner.operations,
+            ext: inner.ext,
+          }),
+          signatures: [],
+        }),
+      );
+      const parsed = TransactionBuilder.fromXDR(tampered.toXDR('base64'), Networks.TESTNET) as Transaction;
+      parsed.sign(AGENT);
+      return parsed;
+    });
+
+    await expect(
+      guardedSign(tx, baseIntent(), memoSwapSigner, 'agent-x402', { network: 'testnet', simulate: sim }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+
+    // Swap network passphrase (testnet -> mainnet).
+    const mainnetSwapSigner = vi.fn(async (assembledTx: Transaction) => {
+      const parsed = TransactionBuilder.fromXDR(assembledTx.toXDR(), Networks.PUBLIC) as Transaction;
+      parsed.sign(AGENT);
+      return parsed;
+    });
+
+    await expect(
+      guardedSign(tx, baseIntent(), mainnetSwapSigner, 'agent-x402', { network: 'testnet', simulate: sim }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+
+    // Return a FeeBumpTransaction object directly from a function signer.
+    const feeBumpSigner = vi.fn(async (assembledTx: Transaction) => {
+      assembledTx.sign(AGENT);
+      const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+        AGENT,
+        '200000',
+        assembledTx,
+        Networks.TESTNET,
+      );
+      feeBump.sign(AGENT);
+      return feeBump as unknown as Transaction;
+    });
+
+    await expect(
+      guardedSign(tx, baseIntent(), feeBumpSigner, 'agent-x402', { network: 'testnet', simulate: sim }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+
+    // Malformed XDR returned by signer maps to AUTH_SWAP_DETECTED.
+    const badXdrSigner = {
+      signTransaction: vi.fn(async () => 'not-valid-xdr!!!'),
+    };
+    await expect(
+      guardedSign(tx, baseIntent(), badXdrSigner, 'agent-x402', { network: 'testnet', simulate: sim }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+  });
+
+  it('allows populating Soroban address-credential signature but blocks nonce/expiration tampering', async () => {
+    const args = [
+      nativeToScVal(Address.fromString(AGENT.publicKey()), { type: 'address' }),
+      nativeToScVal(Address.fromString(MERCHANT), { type: 'address' }),
+      nativeToScVal(10_000_000n, { type: 'i128' }),
+    ];
+    const tx = buildSorobanTx(SERVICE_CONTRACT, 'pay', args);
+    const rootInv = makeContractInvocation(SERVICE_CONTRACT, 'pay', args, [
+      makeContractInvocation(XLM_SAC, 'transfer', [
+        nativeToScVal(Address.fromString(AGENT.publicKey()), { type: 'address' }),
+        nativeToScVal(Address.fromString(MERCHANT), { type: 'address' }),
+        nativeToScVal(10_000_000n, { type: 'i128' }),
+      ]),
+    ]);
+    const addrEntry = new xdr.SorobanAuthorizationEntry({
+      credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+        new xdr.SorobanAddressCredentials({
+          address: Address.fromString(AGENT.publicKey()).toScAddress(),
+          nonce: xdr.Int64.fromString('77'),
+          signatureExpirationLedger: 1_000_050,
+          signature: xdr.ScVal.scvVoid(),
+        }),
+      ),
+      rootInvocation: rootInv,
+    });
+    const sim = async () =>
+      makeSimSuccess([addrEntry], [makeTransferEvent(XLM_SAC, AGENT.publicKey(), MERCHANT, 10_000_000n)]);
+
+    function rebuildWithCred(
+      assembledTx: Transaction,
+      override: { nonce?: string; exp?: number; sig: xdr.ScVal },
+    ): Transaction {
+      const env = xdr.TransactionEnvelope.fromXDR(assembledTx.toXDR(), 'base64');
+      if (env.type !== 'envelopeTypeTx') throw new Error('expected v1 tx');
+      const inner = env.v1.tx;
+      const op0 = inner.operations[0]!;
+      if (op0.body.type !== 'invokeHostFunction') throw new Error('expected invokeHostFunction');
+      const ihf = op0.body.invokeHostFunctionOp;
+      const orig = ihf.auth[0]!;
+      if (orig.credentials.type !== 'sorobanCredentialsAddress') throw new Error('expected address cred');
+      const nextEntry = new xdr.SorobanAuthorizationEntry({
+        credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(
+          new xdr.SorobanAddressCredentials({
+            address: orig.credentials.address.address,
+            nonce: override.nonce ? xdr.Int64.fromString(override.nonce) : orig.credentials.address.nonce,
+            signatureExpirationLedger: override.exp ?? orig.credentials.address.signatureExpirationLedger,
+            signature: override.sig,
+          }),
+        ),
+        rootInvocation: orig.rootInvocation,
+      });
+      const nextOp = new xdr.Operation({
+        sourceAccount: op0.sourceAccount,
+        body: xdr.OperationBody.invokeHostFunction(
+          new xdr.InvokeHostFunctionOp({ hostFunction: ihf.hostFunction, auth: [nextEntry] }),
+        ),
+      });
+      const nextEnv = xdr.TransactionEnvelope.envelopeTypeTx(
+        new xdr.TransactionV1Envelope({
+          tx: new xdr.Transaction({
+            sourceAccount: inner.sourceAccount,
+            fee: inner.fee,
+            seqNum: inner.seqNum,
+            cond: inner.cond,
+            memo: inner.memo,
+            operations: [nextOp],
+            ext: inner.ext,
+          }),
+          signatures: [],
+        }),
+      );
+      const parsed = TransactionBuilder.fromXDR(nextEnv.toXDR('base64'), Networks.TESTNET) as Transaction;
+      parsed.sign(AGENT);
+      return parsed;
+    }
+
+    // Legitimate signer populates ONLY the address credential signature.
+    const legitAddrSigner = vi.fn(async (assembledTx: Transaction) =>
+      rebuildWithCred(assembledTx, { sig: xdr.ScVal.scvBytes(Buffer.alloc(64, 0xab)) }),
+    );
+    const res = await guardedSign(tx, baseIntent(), legitAddrSigner, 'agent-x402', {
+      network: 'testnet',
+      simulate: sim,
+    });
+    expect(res.report.verdict).toBe('ALLOW');
+
+    // Malicious signer extends signatureExpirationLedger to 99_999_999 after R03 passed.
+    const expTamperSigner = vi.fn(async (assembledTx: Transaction) =>
+      rebuildWithCred(assembledTx, {
+        exp: 99_999_999,
+        sig: xdr.ScVal.scvBytes(Buffer.alloc(64, 0xab)),
+      }),
+    );
+    await expect(
+      guardedSign(tx, baseIntent(), expTamperSigner, 'agent-x402', {
+        network: 'testnet',
+        simulate: sim,
+      }),
+    ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
+
+    // Malicious signer tampers nonce in address credentials.
+    const nonceTamperSigner = vi.fn(async (assembledTx: Transaction) =>
+      rebuildWithCred(assembledTx, {
+        nonce: '999',
+        sig: xdr.ScVal.scvBytes(Buffer.alloc(64, 0xab)),
+      }),
+    );
+    await expect(
+      guardedSign(tx, baseIntent(), nonceTamperSigner, 'agent-x402', {
+        network: 'testnet',
+        simulate: sim,
       }),
     ).rejects.toMatchObject({ code: 'AUTH_SWAP_DETECTED' });
   });
